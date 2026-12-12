@@ -3,19 +3,64 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Remix BudgetPal - AI Finance & Life Expense Tracker</title>
-    <meta name="description" content="Intuitive personal finance tracker with AI budget advisor, category limits, monthly/yearly/life expense projections, bank syncing, and dual currency (INR/USD) support." />
-    <meta property="og:title" content="Remix BudgetPal - AI Finance & Life Expense Tracker" />
-    <meta property="og:description" content="Intuitive personal finance tracker with AI budget advisor, category limits, monthly/yearly/life expense projections, bank syncing, and dual currency (INR/USD) support." />
+    <title>BudgetPal - Personal Finance &amp; Budget Planner</title>
+    <meta name="description" content="Personal finance planner with 50/30/20 category limits, monthly, yearly, and 60-year life roadmap projections, CSV/statement import, CSV/Excel/PDF reports, and live INR/USD conversion." />
+    <meta name="keywords" content="budget planner, expense tracker, INR budget, 50 30 20 budget, personal finance, monthly yearly life roadmap" />
+    <meta name="theme-color" content="#047857" />
+    <meta name="robots" content="index, follow" />
+    <link rel="canonical" href="/" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+
+    <meta property="og:title" content="BudgetPal - Personal Finance &amp; Budget Planner" />
+    <meta property="og:description" content="Personal finance planner with 50/30/20 category limits, monthly, yearly, and 60-year life roadmap projections, CSV/statement import, CSV/Excel/PDF reports, and live INR/USD conversion." />
     <meta property="og:type" content="website" />
+    <meta property="og:url" content="/" />
+    <meta property="og:image" content="/og-image.png" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="BudgetPal dashboard preview showing monthly 50/30/20 budgets, INR and USD conversion, and savings roadmap" />
+
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="BudgetPal - Personal Finance &amp; Budget Planner" />
+    <meta name="twitter:description" content="Personal finance planner with 50/30/20 category limits, monthly, yearly, and 60-year life roadmap projections, CSV/statement import, CSV/Excel/PDF reports, and live INR/USD conversion." />
+    <meta name="twitter:image" content="/og-image.png" />
+
+    <!-- Schema.org JSON-LD Structured Data -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "WebApplication",
+      "name": "BudgetPal",
+      "url": "/",
+      "applicationCategory": "FinanceApplication",
+      "operatingSystem": "All modern browsers",
+      "description": "Personal finance planner with 50/30/20 category limits, CSV/statement import, CSV/Excel/PDF reports, life wealth projections, and dual INR/USD currency support.",
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "INR"
+      }
+    }
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Outfit:wght@500;600;700;800&display=swap" rel="stylesheet">
   </head>
   <body class="bg-slate-50 text-slate-800 antialiased font-sans">
-    <div id="root"></div>
+    <div id="root">
+      <div role="status" aria-busy="true" aria-label="Loading BudgetPal" style="min-height:100vh;background:#f8fafc;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;font-family:system-ui,-apple-system,sans-serif;">
+        <div style="width:100%;max-width:440px;background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:24px;box-shadow:0 10px 25px -10px rgba(15,23,42,0.08);">
+          <div style="display:flex;align-items:center;gap:10px;margin-bottom:18px;">
+            <div style="width:32px;height:32px;border-radius:10px;background:#047857;"></div>
+            <div style="height:18px;width:120px;border-radius:8px;background:#e2e8f0;"></div>
+          </div>
+          <div style="height:38px;width:100%;border-radius:10px;background:#f1f5f9;margin-bottom:14px;"></div>
+          <div style="height:38px;width:100%;border-radius:10px;background:#f1f5f9;margin-bottom:14px;"></div>
+          <div style="height:42px;width:100%;border-radius:10px;background:#d1fae5;"></div>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
-

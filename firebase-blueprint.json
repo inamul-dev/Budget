@@ -1,0 +1,254 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile and budget preferences scoped to the authenticated Firebase user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase Auth UID matching the document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Sanitized display name shown in the BudgetPal workspace.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "currencyPreference": {
+          "type": "string",
+          "description": "Preferred display currency.",
+          "enum": ["INR", "USD"]
+        },
+        "monthlyIncome": {
+          "type": "number",
+          "description": "Configured monthly income baseline in preferred currency."
+        },
+        "aaLinkedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp of most recent Account Aggregator sync.",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-update timestamp."
+        }
+      },
+      "required": ["userId", "displayName", "currencyPreference", "createdAt", "updatedAt"]
+    },
+    "AAConsent": {
+      "title": "AAConsent",
+      "description": "Account Aggregator consent metadata record synced after server-side Setu AA API calls. Never stores secrets or tokens.",
+      "type": "object",
+      "properties": {
+        "consentId": {
+          "type": "string",
+          "description": "Setu AA consent request identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "provider": {
+          "type": "string",
+          "description": "Active AA provider identifier.",
+          "enum": ["setu"]
+        },
+        "vua": {
+          "type": "string",
+          "description": "Customer Virtual User Address handle (e.g. 9999999999@onemoney).",
+          "minLength": 5,
+          "maxLength": 100
+        },
+        "status": {
+          "type": "string",
+          "description": "Current lifecycle status returned by AA provider.",
+          "enum": ["PENDING", "ACTIVE", "REJECTED", "REVOKED", "REVOKE_REQUESTED", "EXPIRED", "PAUSED"]
+        },
+        "fiTypes": {
+          "type": "array",
+          "description": "Requested Financial Information types (bounded list)."
+        },
+        "dataRangeFrom": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Historical data fetch start timestamp.",
+          "minLength": 10,
+          "maxLength": 64
+        },
+        "dataRangeTo": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Historical data fetch end timestamp.",
+          "minLength": 10,
+          "maxLength": 64
+        },
+        "purposeCode": {
+          "type": "string",
+          "description": "ReBIT AA consent purpose code (e.g. 101, 102, 103).",
+          "minLength": 1,
+          "maxLength": 12
+        },
+        "purposeText": {
+          "type": "string",
+          "description": "Human-readable consent purpose description.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "fetchType": {
+          "type": "string",
+          "description": "Data fetch cadence mode.",
+          "enum": ["PERIODIC", "ONETIME"]
+        },
+        "frequencyUnit": {
+          "type": "string",
+          "description": "Fetch frequency unit.",
+          "enum": ["HOUR", "DAY", "MONTH", "YEAR", "ONCE"]
+        },
+        "frequencyValue": {
+          "type": "number",
+          "description": "Fetch frequency numeric interval."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-update timestamp."
+        }
+      },
+      "required": [
+        "consentId",
+        "userId",
+        "provider",
+        "vua",
+        "status",
+        "fiTypes",
+        "dataRangeFrom",
+        "dataRangeTo",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TransactionRecord": {
+      "title": "TransactionRecord",
+      "description": "Sanitized financial transaction belonging to the user, either entered manually or imported via AA/CSV.",
+      "type": "object",
+      "properties": {
+        "txId": {
+          "type": "string",
+          "description": "Unique transaction document identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Sanitized merchant or transaction narration.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "originalAmount": {
+          "type": "number",
+          "description": "Exact positive transaction amount in original currency."
+        },
+        "originalCurrency": {
+          "type": "string",
+          "description": "Original transaction currency.",
+          "enum": ["INR", "USD"]
+        },
+        "type": {
+          "type": "string",
+          "description": "Transaction flow classification.",
+          "enum": ["expense", "income", "transfer"]
+        },
+        "category": {
+          "type": "string",
+          "description": "Assigned BudgetPal category.",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "date": {
+          "type": "string",
+          "description": "Calendar transaction date in YYYY-MM-DD format.",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "source": {
+          "type": "string",
+          "description": "Record origin.",
+          "enum": ["manual", "csv_import", "statement_import", "recurring_auto", "aa_sync"]
+        },
+        "consentId": {
+          "type": "string",
+          "description": "Optional Account Aggregator consent identifier.",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-update timestamp."
+        }
+      },
+      "required": [
+        "txId",
+        "userId",
+        "title",
+        "originalAmount",
+        "originalCurrency",
+        "type",
+        "category",
+        "date",
+        "source",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Per-user private profile and preference metadata."
+    },
+    "/users/{userId}/consents/{consentId}": {
+      "schema": { "$ref": "#/entities/AAConsent" },
+      "description": "Per-user Account Aggregator consent metadata synced from the server."
+    },
+    "/users/{userId}/transactions/{txId}": {
+      "schema": { "$ref": "#/entities/TransactionRecord" },
+      "description": "Per-user unified financial transaction records synced to Firestore."
+    }
+  }
+}

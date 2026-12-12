@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <rect width="32" height="32" rx="8" fill="#047857"/>
+  <!-- Wallet Body -->
+  <rect x="5" y="8" width="22" height="16" rx="3" fill="#065f46" stroke="#34d399" stroke-width="1.5"/>
+  <!-- Wallet Flap & Clasp -->
+  <path d="M19 13h7a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2h-7a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1z" fill="#047857" stroke="#34d399" stroke-width="1.2"/>
+  <circle cx="23.5" cy="16" r="1.2" fill="#fbbf24"/>
+  <!-- Coin Accent -->
+  <circle cx="12" cy="12" r="2.5" fill="#f59e0b" stroke="#fef3c7" stroke-width="1"/>
+</svg>

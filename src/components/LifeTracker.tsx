@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { Suspense, lazy, useState, useMemo } from 'react';
 import {
   Sparkles,
   Sliders,
@@ -7,53 +7,70 @@ import {
   Plus,
   Compass,
   CheckCircle2,
-  HelpCircle,
-  PiggyBank,
-  Award,
-  Zap,
   RotateCcw,
   Trophy,
-  ReceiptText,
   Clock,
+  PiggyBank,
+  ShieldAlert,
+  Calendar,
 } from 'lucide-react';
-import { Currency, LifeBaseline, LifeMilestone, Transaction } from '../types';
-import { INITIAL_LIFE_MILESTONES, USD_TO_INR } from '../data/initialData';
-import { formatCurrency, getConvertedAmount } from '../utils/formatters';
+import {
+  Currency,
+  LifeAssumptions,
+  LifeBaseline,
+  LifeMilestone,
+  ScheduledTransaction,
+  Transaction,
+} from '../types';
+import {
+  convertExactAmount,
+  DEFAULT_USD_TO_INR_RATE,
+} from '../utils/currency';
+import { formatCurrency, safePercentage } from '../utils/formatters';
+import { computeLifeRoadmapProjection } from '../utils/lifeProjection';
 import { MilestoneIcon } from './CategoryIcon';
+import { sanitizePlainText } from '../utils/sanitize';
+import { ChartSkeleton } from './SkeletonLoader';
+
+const LifeTrajectoryChart = lazy(() => import('./charts/LifeTrajectoryChart'));
 
 interface LifeTrackerProps {
+  transactions: Transaction[];
+  scheduledTransactions: ScheduledTransaction[];
+  profileMonthlyIncome?: number;
+  profileMonthlyIncomeCurrency?: Currency;
   baseline: LifeBaseline;
   onUpdateBaseline: (newBaseline: LifeBaseline) => void;
+  assumptions: LifeAssumptions;
+  onUpdateAssumptions: (next: LifeAssumptions) => void;
   milestones: LifeMilestone[];
   onUpdateMilestones: (newMilestones: LifeMilestone[]) => void;
   currency: Currency;
-  onOpenAI: (mode?: 'chat' | 'afford' | 'review') => void;
-  onOpenReset?: () => void;
+  usdToInrRate?: number;
+  onOpenAI: (mode?: 'ask' | 'review') => void;
+  aiEnabled?: boolean;
   onUndoReset?: () => void;
   hasUndoBackup?: boolean;
 }
 
 export const LifeTracker: React.FC<LifeTrackerProps> = ({
+  transactions,
+  scheduledTransactions,
+  profileMonthlyIncome,
+  profileMonthlyIncomeCurrency = 'INR',
   baseline,
   onUpdateBaseline,
+  assumptions,
+  onUpdateAssumptions,
   milestones,
   onUpdateMilestones,
   currency,
+  usdToInrRate = DEFAULT_USD_TO_INR_RATE,
   onOpenAI,
-  onOpenReset,
+  aiEnabled = true,
   onUndoReset,
   hasUndoBackup = false,
 }) => {
-  // Time period: 1 to 60 years (default 10 years)
-  const [lifeSpanYears, setLifeSpanYears] = useState<number>(10);
-  // Expected investment return rate (default 7% p.a.)
-  const [returnRate, setReturnRate] = useState<number>(7);
-  // Expected inflation / annual expense growth rate (default 4% p.a.)
-  const [inflationRate, setInflationRate] = useState<number>(4);
-  // Extra monthly savings booster for simulation
-  const [extraMonthlySave, setExtraMonthlySave] = useState<number>(0);
-
-  // Editing baseline finances
   const [isEditingBaseline, setIsEditingBaseline] = useState(false);
   const [inputIncome, setInputIncome] = useState(
     String(currency === 'INR' ? baseline.incomeINR : baseline.incomeUSD)
@@ -68,90 +85,100 @@ export const LifeTracker: React.FC<LifeTrackerProps> = ({
   const [newAmount, setNewAmount] = useState<string>('500000');
   const [newEmoji, setNewEmoji] = useState('ShieldCheck');
 
-  // Compute baseline monthly income and expense from independent life baseline
-  const baselineMonthly = useMemo(() => {
-    const monthlyIncome = currency === 'INR' ? baseline.incomeINR : baseline.incomeUSD;
-    const monthlyExpense = currency === 'INR' ? baseline.expenseINR : baseline.expenseUSD;
-
-    return {
-      income: monthlyIncome,
-      expense: monthlyExpense,
-      netMonthlySave: Math.max(0, monthlyIncome - monthlyExpense),
-    };
-  }, [baseline, currency]);
-
-  // Calculate year-by-year trajectory for the chosen lifespan (1 to 60 years)
-  const trajectory = useMemo(() => {
-    const yearsData: Array<{
-      year: number;
-      cumulativeExpenses: number;
-      cashSavings: number;
-      investedWealth: number;
-    }> = [];
-
-    const monthlyContribution = baselineMonthly.netMonthlySave + extraMonthlySave;
-    let runningInvestedWealth = 0;
-    let runningCashSavings = 0;
-    let runningCumulativeExpenses = 0;
-
-    let currentAnnualExpense = baselineMonthly.expense * 12;
-
-    const r = returnRate / 100;
-    const inf = inflationRate / 100;
-
-    for (let yr = 1; yr <= lifeSpanYears; yr++) {
-      // Annual expenses with inflation
-      runningCumulativeExpenses += currentAnnualExpense;
-      currentAnnualExpense *= 1 + inf;
-
-      // Annual savings added
-      const annualSaved = monthlyContribution * 12;
-      runningCashSavings += annualSaved;
-
-      // Compound wealth calculation: (previous wealth + year's savings) * (1 + return)
-      runningInvestedWealth = (runningInvestedWealth + annualSaved) * (1 + r);
-
-      yearsData.push({
-        year: yr,
-        cumulativeExpenses: Math.round(runningCumulativeExpenses),
-        cashSavings: Math.round(runningCashSavings),
-        investedWealth: Math.round(runningInvestedWealth),
-      });
-    }
-
-    return yearsData;
-  }, [
-    baselineMonthly,
-    extraMonthlySave,
-    lifeSpanYears,
-    returnRate,
-    inflationRate,
-  ]);
-
-  const finalYearData = trajectory[trajectory.length - 1] || {
-    cumulativeExpenses: 0,
-    cashSavings: 0,
-    investedWealth: 0,
-  };
-
-  const maxChartValue = Math.max(
-    finalYearData.investedWealth,
-    finalYearData.cumulativeExpenses,
-    1000
+  const projection = useMemo(
+    () =>
+      computeLifeRoadmapProjection({
+        transactions,
+        scheduledTransactions,
+        profileMonthlyIncome,
+        profileMonthlyIncomeCurrency:
+          profileMonthlyIncomeCurrency === 'USD' ? 'USD' : 'INR',
+        baseline,
+        assumptions,
+        milestones,
+        currency,
+        usdToInrRate,
+      }),
+    [
+      transactions,
+      scheduledTransactions,
+      profileMonthlyIncome,
+      profileMonthlyIncomeCurrency,
+      baseline,
+      assumptions,
+      milestones,
+      currency,
+      usdToInrRate,
+    ]
   );
 
-  // Handle adding new custom milestone
+  const hasChartData =
+    projection.monthlyIncomeUsed > 0 ||
+    projection.monthlyExpenseUsed > 0 ||
+    projection.startingNetWorth > 0;
+
+  const currentStartingInput = useMemo(() => {
+    const baseCur = assumptions.startingNetWorthBaseCurrency || currency;
+    const rawVal =
+      baseCur === 'INR'
+        ? assumptions.startingNetWorthINR || 0
+        : assumptions.startingNetWorthUSD || 0;
+    return Math.round(convertExactAmount(rawVal, baseCur, currency, usdToInrRate));
+  }, [assumptions, currency, usdToInrRate]);
+
+  const handleUpdateHorizon = (years: number) => {
+    const clamped = Math.min(60, Math.max(1, Math.round(years || 1)));
+    onUpdateAssumptions({ ...assumptions, horizonYears: clamped });
+  };
+
+  const handleUpdateReturnRate = (rate: number) => {
+    const clamped = Math.min(25, Math.max(0, Number.isFinite(rate) ? rate : 0));
+    onUpdateAssumptions({ ...assumptions, investmentReturnRate: clamped });
+  };
+
+  const handleUpdateInflationRate = (rate: number) => {
+    const clamped = Math.min(20, Math.max(0, Number.isFinite(rate) ? rate : 0));
+    onUpdateAssumptions({ ...assumptions, inflationRate: clamped });
+  };
+
+  const handleUpdateStartingNetWorth = (val: number) => {
+    const safeVal = Math.max(0, Number.isFinite(val) ? val : 0);
+    onUpdateAssumptions({
+      ...assumptions,
+      startingNetWorthINR: convertExactAmount(safeVal, currency, 'INR', usdToInrRate),
+      startingNetWorthUSD: convertExactAmount(safeVal, currency, 'USD', usdToInrRate),
+      startingNetWorthBaseCurrency: currency,
+    });
+  };
+
+  const handleSaveBaseline = () => {
+    const inc = Math.max(0, parseFloat(inputIncome) || 0);
+    const exp = Math.max(0, parseFloat(inputExpense) || 0);
+    onUpdateBaseline({
+      incomeINR: convertExactAmount(inc, currency, 'INR', usdToInrRate),
+      incomeUSD: convertExactAmount(inc, currency, 'USD', usdToInrRate),
+      expenseINR: convertExactAmount(exp, currency, 'INR', usdToInrRate),
+      expenseUSD: convertExactAmount(exp, currency, 'USD', usdToInrRate),
+    });
+    onUpdateAssumptions({ ...assumptions, useYearlyAverageBaseline: false });
+    setIsEditingBaseline(false);
+  };
+
   const handleCreateMilestone = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newTitle.trim()) return;
+    const cleanTitle = sanitizePlainText(newTitle, 100);
+    if (!cleanTitle) return;
 
-    const amt = parseFloat(newAmount) || 100000;
+    const amt = Math.max(100, parseFloat(newAmount) || 100000);
+    const safeYears = Math.max(1, Math.min(60, newYears || 1));
     const item: LifeMilestone = {
       id: `milestone-${Date.now()}`,
-      title: newTitle,
-      targetYears: newYears,
-      targetAmountINR: currency === 'INR' ? amt : amt * USD_TO_INR,
-      targetAmountUSD: currency === 'USD' ? amt : amt / USD_TO_INR,
+      title: cleanTitle,
+      targetYears: safeYears,
+      originalTargetAmount: amt,
+      originalTargetCurrency: currency,
+      targetAmountINR: convertExactAmount(amt, currency, 'INR', usdToInrRate),
+      targetAmountUSD: convertExactAmount(amt, currency, 'USD', usdToInrRate),
       category: 'Personal Goal',
       emoji: newEmoji,
     };
@@ -164,402 +191,410 @@ export const LifeTracker: React.FC<LifeTrackerProps> = ({
   };
 
   const handleDeleteMilestone = (id: string) => {
-    const updated = milestones.filter((m) => m.id !== id);
-    onUpdateMilestones(updated);
-  };
-
-  const handleSaveBaseline = () => {
-    const inc = parseFloat(inputIncome) || 0;
-    const exp = parseFloat(inputExpense) || 0;
-
-    const isINR = currency === 'INR';
-    onUpdateBaseline({
-      incomeINR: isINR ? Math.round(inc) : Math.round(inc * USD_TO_INR),
-      incomeUSD: isINR ? Number((inc / USD_TO_INR).toFixed(2)) : inc,
-      expenseINR: isINR ? Math.round(exp) : Math.round(exp * USD_TO_INR),
-      expenseUSD: isINR ? Number((exp / USD_TO_INR).toFixed(2)) : exp,
-    });
-    setIsEditingBaseline(false);
-  };
-
-  const handleSetZeroBaseline = () => {
-    onUpdateBaseline({
-      incomeINR: 0,
-      incomeUSD: 0,
-      expenseINR: 0,
-      expenseUSD: 0,
-    });
-    setInputIncome('0');
-    setInputExpense('0');
-    setIsEditingBaseline(false);
-  };
-
-  const handleSetStandardBaseline = () => {
-    onUpdateBaseline({
-      incomeINR: 95000,
-      incomeUSD: 1120,
-      expenseINR: 52000,
-      expenseUSD: 610,
-    });
-    setInputIncome(currency === 'INR' ? '95000' : '1120');
-    setInputExpense(currency === 'INR' ? '52000' : '610');
-    setIsEditingBaseline(false);
+    onUpdateMilestones(milestones.filter((m) => m.id !== id));
   };
 
   return (
     <div className="space-y-6 pb-12">
-      {/* Separation Banner */}
+      {/* Section Intro Banner */}
       <div
-        id="life-independent-banner"
-        className="bg-gradient-to-r from-purple-50 via-indigo-50 to-emerald-50 border border-purple-200/80 rounded-2xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-2xs"
+        id="life-roadmap-banner"
+        className="bg-slate-900 border border-slate-800 text-white rounded-2xl p-5 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 shadow-sm"
       >
-        <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-xl bg-purple-600 text-white flex items-center justify-center font-bold text-base shadow-xs shrink-0">
-            <Compass className="w-5 h-5 text-white" />
+        <div className="flex items-start gap-3.5">
+          <div className="w-10 h-10 rounded-xl bg-emerald-700 text-white flex items-center justify-center font-bold shadow-xs shrink-0">
+            <Compass className="w-5 h-5 text-white" aria-hidden="true" />
           </div>
           <div>
-            <h3 className="text-sm font-black text-purple-950 font-outfit flex items-center gap-2">
-              <span>Life Tracker (Runs Separately)</span>
-              <span className="text-[10px] bg-purple-100 text-purple-800 font-extrabold px-2 py-0.5 rounded-full border border-purple-200">
-                Independent 1-60 Year Roadmap
-              </span>
-            </h3>
-            <p className="text-xs text-purple-800/80">
-              For long-term life planning: Model compound wealth, inflation impact, and lifetime milestones. Monthly & yearly expenses do not bleed into this space.
+            <h2 className="text-lg sm:text-xl font-black text-white font-outfit">
+              Life Roadmap (1 to 60-Year Financial Projection)
+            </h2>
+            <p className="text-xs sm:text-sm text-slate-200 mt-0.5 max-w-2xl">
+              Forward net worth projection built from your Yearly monthly averages, recurring expenses, goals, and adjustable return &amp; inflation assumptions.
             </p>
           </div>
         </div>
 
-        {hasUndoBackup && onUndoReset && (
-          <button
-            type="button"
-            onClick={onUndoReset}
-            className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 transition cursor-pointer"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span>Undo Recent Reset</span>
-          </button>
-        )}
-      </div>
-
-      {/* Title & Concept Card */}
-      <div className="bg-gradient-to-r from-purple-900 via-indigo-900 to-slate-900 text-white p-6 rounded-3xl shadow-md">
-        <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-purple-500/30 text-purple-200 text-xs font-bold border border-purple-400/30">
-              <Sparkles className="w-3.5 h-3.5 text-amber-300" />
-              <span>Independent Section 3: Overall Life Expense & Wealth Tracker</span>
-            </div>
-            <h2 className="text-xl sm:text-2xl font-black font-outfit text-white">
-              Plan Your Future: 1 Year to 60 Years
-            </h2>
-            <p className="text-xs sm:text-sm text-purple-200/90 max-w-xl">
-              See how small habits today compound into immense freedom over 1 to 60 years.
-              Runs independently from monthly and yearly tracking.
-            </p>
-          </div>
-
-          <div className="flex items-center gap-2">
-            {onOpenReset && (
-              <button
-                id="btn-life-reset-scratch"
-                type="button"
-                onClick={onOpenReset}
-                className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs sm:text-sm font-semibold border border-white/20 transition cursor-pointer"
-                title="Reset baseline to 0 & clear milestones"
-              >
-                <RotateCcw className="w-4 h-4 text-rose-300" />
-                <span>Reset Life to 0</span>
-              </button>
-            )}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {hasUndoBackup && onUndoReset && (
+            <button
+              type="button"
+              onClick={onUndoReset}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 transition cursor-pointer whitespace-nowrap"
+            >
+              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Undo Reset</span>
+            </button>
+          )}
+          {aiEnabled && (
             <button
               id="btn-life-ask-ai"
               type="button"
-              onClick={() => onOpenAI('chat')}
-              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-bold shadow-md shadow-indigo-500/20 transition cursor-pointer"
+              onClick={() => onOpenAI('ask')}
+              className="group btn-cta inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-bold shadow-md shadow-indigo-500/20 transition cursor-pointer whitespace-nowrap"
             >
-              <Sparkles className="w-4 h-4 text-indigo-200" />
-              <span>AI Wealth Advisor</span>
+              <Sparkles className="w-4 h-4 text-indigo-100 icon-pop" aria-hidden="true" />
+              <span>Ask AI Insights</span>
             </button>
-          </div>
+          )}
         </div>
       </div>
 
-      {/* Independent Life Baseline Finances Card */}
+      {/* Interactive Assumptions & Baseline Controls */}
       <div
-        id="life-baseline-finances-card"
-        className="bg-white p-5 rounded-2xl border border-slate-200 shadow-2xs space-y-4"
+        id="life-assumptions-panel"
+        className="bg-white p-5 rounded-2xl border border-slate-200 shadow-2xs space-y-5"
       >
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-3">
           <div>
             <h3 className="text-base font-bold text-slate-900 font-outfit flex items-center gap-2">
-              <span>Life Baseline Monthly Finances (Independent)</span>
-            </h3>
-            <p className="text-xs text-slate-700">
-              The monthly earnings and living costs used to calculate your 1 to 60-year projection.
-            </p>
-          </div>
-
-          <div className="flex items-center gap-2">
-            {!isEditingBaseline ? (
-              <>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setInputIncome(String(baselineMonthly.income));
-                    setInputExpense(String(baselineMonthly.expense));
-                    setIsEditingBaseline(true);
-                  }}
-                  className="px-3 py-1.5 text-xs font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-xl border border-indigo-200 transition cursor-pointer"
-                >
-                  Edit Baseline
-                </button>
-                <button
-                  type="button"
-                  onClick={handleSetZeroBaseline}
-                  className="px-3 py-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 rounded-xl border border-rose-200 transition cursor-pointer"
-                >
-                  Set to 0 (Scratch)
-                </button>
-              </>
-            ) : (
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setIsEditingBaseline(false)}
-                  className="px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl transition cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={handleSaveBaseline}
-                  className="px-3.5 py-1.5 text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl shadow-xs transition cursor-pointer"
-                >
-                  Save Baseline
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {isEditingBaseline ? (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-4 rounded-xl bg-slate-50 border border-slate-200">
-            <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">
-                Baseline Monthly Income ({currency})
-              </label>
-              <input
-                type="number"
-                value={inputIncome}
-                onChange={(e) => setInputIncome(e.target.value)}
-                className="w-full px-3 py-2 text-sm rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 bg-white"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">
-                Baseline Monthly Expenses ({currency})
-              </label>
-              <input
-                type="number"
-                value={inputExpense}
-                onChange={(e) => setInputExpense(e.target.value)}
-                className="w-full px-3 py-2 text-sm rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 bg-white"
-              />
-            </div>
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-100">
-              <span className="text-[11px] font-bold text-slate-700 uppercase">Monthly Income</span>
-              <div className="text-xl font-black text-emerald-700 font-outfit mt-1">
-                {formatCurrency(baselineMonthly.income, currency)}
-              </div>
-            </div>
-            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-100">
-              <span className="text-[11px] font-bold text-slate-700 uppercase">Monthly Living Expense</span>
-              <div className="text-xl font-black text-rose-700 font-outfit mt-1">
-                {formatCurrency(baselineMonthly.expense, currency)}
-              </div>
-            </div>
-            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-100">
-              <span className="text-[11px] font-bold text-slate-700 uppercase">Net Monthly Savings</span>
-              <div className="text-xl font-black text-indigo-700 font-outfit mt-1">
-                {formatCurrency(baselineMonthly.netMonthlySave, currency)}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {baselineMonthly.expense === 0 && baselineMonthly.income === 0 && (
-          <div className="flex items-center justify-between text-xs text-amber-800 bg-amber-50 p-3 rounded-xl border border-amber-200">
-            <span>Baseline is currently 0 (Clean Slate). You can model via Extra Booster below or click restore:</span>
-            <button
-              type="button"
-              onClick={handleSetStandardBaseline}
-              className="font-bold underline hover:text-amber-950 cursor-pointer"
-            >
-              Restore Standard Baseline
-            </button>
-          </div>
-        )}
-      </div>
-
-      {/* Time Horizon Slider & Quick Presets (1 to 60 Years) */}
-      <div
-        id="life-horizon-controls"
-        className="bg-white p-5 rounded-2xl border border-slate-200 shadow-2xs space-y-4"
-      >
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div>
-            <h3 className="text-base font-bold text-slate-900 font-outfit flex items-center gap-2">
               <Sliders className="w-5 h-5 text-indigo-600" />
-              <span>Choose Your Life Time Horizon (1 to 60 Years)</span>
+              <span>Projection Assumptions &amp; Horizon</span>
             </h3>
-            <p className="text-xs text-slate-700">
-              Select how many years into your future you want to project
+            <p className="text-xs text-slate-600 mt-0.5">
+              Active baseline source: <b className="text-slate-900">{projection.sourceLabel}</b>
+              {projection.monthlyRecurringExpenses > 0 && (
+                <span>
+                  {' '}
+                  • Recurring bills floor: <b>{formatCurrency(projection.monthlyRecurringExpenses, currency)}/mo</b>
+                </span>
+              )}
             </p>
           </div>
-          <div className="flex items-center gap-2 bg-indigo-50 border border-indigo-200 px-3 py-1.5 rounded-xl">
-            <span className="text-xs text-indigo-700 font-bold uppercase">Horizon:</span>
-            <span className="text-lg font-black text-indigo-700 font-outfit">
-              {lifeSpanYears} {lifeSpanYears === 1 ? 'Year' : 'Years'}
-            </span>
-          </div>
-        </div>
 
-        {/* Quick Presets Buttons */}
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs font-semibold text-slate-600">Quick Pick:</span>
-          {[1, 5, 10, 20, 30, 40, 50, 60].map((preset) => (
+          <div className="flex flex-wrap items-center gap-2">
             <button
-              key={preset}
+              id="btn-toggle-baseline-source"
               type="button"
-              onClick={() => setLifeSpanYears(preset)}
-              className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
-                lifeSpanYears === preset
-                  ? 'bg-indigo-600 text-white shadow-xs'
-                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+              onClick={() =>
+                onUpdateAssumptions({
+                  ...assumptions,
+                  useYearlyAverageBaseline: assumptions.useYearlyAverageBaseline === false,
+                })
+              }
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer whitespace-nowrap ${
+                assumptions.useYearlyAverageBaseline !== false
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                  : 'bg-slate-100 text-slate-800 border-slate-300 hover:bg-slate-200'
               }`}
             >
-              {preset} {preset === 1 ? 'Yr' : 'Yrs'}
+              {assumptions.useYearlyAverageBaseline !== false
+                ? 'Auto from Yearly Averages'
+                : 'Using Custom Baseline'}
             </button>
-          ))}
+
+            <button
+              id="btn-edit-life-baseline"
+              type="button"
+              onClick={() => {
+                setInputIncome(String(Math.round(projection.monthlyIncomeUsed)));
+                setInputExpense(String(Math.round(projection.monthlyExpenseUsed)));
+                setIsEditingBaseline((prev) => !prev);
+              }}
+              className="btn-lift px-3 py-1.5 text-xs font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-xl border border-indigo-200 transition cursor-pointer whitespace-nowrap"
+            >
+              {isEditingBaseline ? 'Close Baseline Editor' : 'Customize Baseline'}
+            </button>
+          </div>
         </div>
 
-        {/* Main Slider */}
-        <div className="space-y-2 pt-2">
-          <input
-            id="life-span-slider"
-            type="range"
-            min={1}
-            max={60}
-            step={1}
-            value={lifeSpanYears}
-            onChange={(e) => setLifeSpanYears(parseInt(e.target.value, 10))}
-            className="w-full accent-indigo-600 cursor-pointer h-2 bg-slate-100 rounded-lg"
-          />
-          <div className="flex justify-between text-[11px] text-slate-600 font-semibold px-1">
-            <span>1 Year (Short term)</span>
-            <span>10 Years (Medium term)</span>
-            <span>30 Years (Retirement)</span>
-            <span>60 Years (Full Lifetime)</span>
+        {isEditingBaseline && (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-4 rounded-xl bg-slate-50 border border-slate-200 items-end">
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Custom Monthly Income ({currency})
+              </label>
+              <input
+                id="input-life-custom-income"
+                type="number"
+                min={0}
+                value={inputIncome}
+                onChange={(e) => setInputIncome(e.target.value)}
+                className="w-full px-3 py-2 text-sm rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Custom Monthly Expense ({currency})
+              </label>
+              <input
+                id="input-life-custom-expense"
+                type="number"
+                min={0}
+                value={inputExpense}
+                onChange={(e) => setInputExpense(e.target.value)}
+                className="w-full px-3 py-2 text-sm rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleSaveBaseline}
+                className="btn-cta px-4 py-2 text-xs font-bold bg-indigo-700 hover:bg-indigo-800 text-white rounded-xl cursor-pointer"
+              >
+                Apply Custom Baseline
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Sliders & Numeric Inputs: Horizon (1-60), Investment Return %, Inflation %, Starting Net Worth */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+            <div className="flex items-center justify-between">
+              <label htmlFor="life-span-slider" className="text-xs font-bold text-slate-800">
+                Horizon (1–60 Yrs)
+              </label>
+              <span id="life-horizon-value" className="text-sm font-black text-indigo-700 font-outfit">
+                {projection.horizonYears} {projection.horizonYears === 1 ? 'Yr' : 'Yrs'}
+              </span>
+            </div>
+            <input
+              id="life-span-slider"
+              type="range"
+              min={1}
+              max={60}
+              step={1}
+              value={projection.horizonYears}
+              onChange={(e) => handleUpdateHorizon(parseInt(e.target.value, 10))}
+              className="w-full accent-indigo-700 cursor-pointer h-2 bg-slate-200 rounded-lg"
+            />
+            <div className="flex flex-wrap gap-1 pt-0.5">
+              {[5, 10, 20, 30, 50, 60].map((yr) => (
+                <button
+                  key={yr}
+                  type="button"
+                  onClick={() => handleUpdateHorizon(yr)}
+                  className={`px-2 py-0.5 rounded text-[10px] font-bold transition cursor-pointer ${
+                    projection.horizonYears === yr
+                      ? 'bg-indigo-700 text-white'
+                      : 'bg-white text-slate-800 border border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  {yr}y
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+            <div className="flex items-center justify-between">
+              <label htmlFor="input-life-return" className="text-xs font-bold text-slate-800">
+                Expected Return (%/yr)
+              </label>
+              <span className="text-sm font-black text-emerald-700 font-outfit">
+                {projection.investmentReturnRate}%
+              </span>
+            </div>
+            <input
+              id="input-life-return"
+              type="number"
+              min={0}
+              max={25}
+              step={0.5}
+              value={assumptions.investmentReturnRate}
+              onChange={(e) => handleUpdateReturnRate(parseFloat(e.target.value))}
+              className="w-full px-3 py-1.5 text-sm font-bold rounded-lg border border-slate-300 bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600"
+            />
+            <p className="text-[11px] text-slate-600">Annual portfolio growth rate</p>
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+            <div className="flex items-center justify-between">
+              <label htmlFor="input-life-inflation" className="text-xs font-bold text-slate-800">
+                Inflation Rate (%/yr)
+              </label>
+              <span className="text-sm font-black text-amber-700 font-outfit">
+                {projection.inflationRate}%
+              </span>
+            </div>
+            <input
+              id="input-life-inflation"
+              type="number"
+              min={0}
+              max={20}
+              step={0.5}
+              value={assumptions.inflationRate}
+              onChange={(e) => handleUpdateInflationRate(parseFloat(e.target.value))}
+              className="w-full px-3 py-1.5 text-sm font-bold rounded-lg border border-slate-300 bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-600"
+            />
+            <p className="text-[11px] text-slate-600">Adjusts expenses &amp; real value</p>
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+            <div className="flex items-center justify-between">
+              <label htmlFor="input-life-starting-nw" className="text-xs font-bold text-slate-800">
+                Starting Net Worth
+              </label>
+              <span className="text-[11px] font-bold text-slate-600">{currency}</span>
+            </div>
+            <input
+              id="input-life-starting-nw"
+              type="number"
+              min={0}
+              step={currency === 'INR' ? 10000 : 500}
+              value={currentStartingInput}
+              onChange={(e) => handleUpdateStartingNetWorth(parseFloat(e.target.value))}
+              className="w-full px-3 py-1.5 text-sm font-bold rounded-lg border border-slate-300 bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-600"
+            />
+            <p className="text-[11px] text-slate-600">Current savings + investments</p>
           </div>
         </div>
       </div>
 
-      {/* 3 Big Projection Metric Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        {/* Invested Wealth with Compound Growth */}
+      {/* 4 Key Roadmap Metric Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div
-          id="card-projected-wealth"
-          className="bg-white p-5 rounded-2xl border-2 border-emerald-300 shadow-2xs hover:shadow-sm transition relative overflow-hidden"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-emerald-800 uppercase tracking-wider">
-              Projected Lifetime Wealth
-            </span>
-            <div className="p-1.5 rounded-xl bg-emerald-50 text-emerald-600">
-              <Trophy className="w-5 h-5" />
-            </div>
-          </div>
-          <div className="mt-2">
-            <span className="text-2xl sm:text-3xl font-black text-emerald-700 font-outfit">
-              {formatCurrency(finalYearData.investedWealth, currency)}
-            </span>
-          </div>
-          <p className="mt-1 text-xs text-slate-700">
-            Compound growth @ {returnRate}% annual return
-          </p>
-          <div className="mt-2 inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md">
-            <span>+</span>
-            <span>
-              {formatCurrency(finalYearData.investedWealth - finalYearData.cashSavings, currency)}
-            </span>
-            <span>from compound interest</span>
-          </div>
-        </div>
-
-        {/* Lifetime Cumulative Living Expenses */}
-        <div
-          id="card-projected-expenses"
-          className="bg-white p-5 rounded-2xl border border-slate-200 shadow-2xs hover:shadow-sm transition"
+          id="card-life-savings-rate"
+          className="group card-hover bg-white p-5 rounded-2xl border border-slate-200 hover:border-indigo-300 shadow-2xs"
         >
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold text-slate-700 uppercase tracking-wider">
-              Total Lifetime Expenses
+              Savings Rate
             </span>
-            <div className="p-1.5 rounded-xl bg-slate-50 text-slate-600">
-              <ReceiptText className="w-5 h-5" />
-            </div>
-          </div>
-          <div className="mt-2">
-            <span className="text-2xl sm:text-3xl font-black text-slate-900 font-outfit">
-              {formatCurrency(finalYearData.cumulativeExpenses, currency)}
-            </span>
-          </div>
-          <p className="mt-1 text-xs text-slate-700">
-            Total money needed to live over {lifeSpanYears} years (with {inflationRate}% inflation)
-          </p>
-        </div>
-
-        {/* Financial Freedom Ratio */}
-        <div
-          id="card-freedom-ratio"
-          className="bg-white p-5 rounded-2xl border border-slate-200 shadow-2xs hover:shadow-sm transition"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-slate-700 uppercase tracking-wider">
-              Financial Freedom Status
-            </span>
-            <div className="p-1.5 rounded-xl bg-indigo-50 text-indigo-600">
-              <Compass className="w-5 h-5" />
+            <div className="card-icon w-9 h-9 rounded-xl bg-indigo-100 text-indigo-700 flex items-center justify-center">
+              <PiggyBank className="w-5 h-5" />
             </div>
           </div>
           <div className="mt-2">
             <span
               className={`text-2xl sm:text-3xl font-black font-outfit ${
-                finalYearData.investedWealth >= finalYearData.cumulativeExpenses * 0.5
-                  ? 'text-indigo-600'
-                  : 'text-amber-600'
+                projection.savingsRatePercent >= 20
+                  ? 'text-emerald-700'
+                  : projection.savingsRatePercent >= 0
+                  ? 'text-indigo-700'
+                  : 'text-rose-700'
               }`}
             >
-              {finalYearData.investedWealth >= finalYearData.cumulativeExpenses * 0.5
-                ? 'Financial Independence Achieved'
-                : 'Accumulation Phase'}
+              {projection.savingsRatePercent}%
+            </span>
+          </div>
+          <p className="mt-1 text-xs text-slate-600">
+            Net monthly savings: <b>{formatCurrency(projection.monthlySavings, currency)}</b>
+          </p>
+        </div>
+
+        <div
+          id="card-life-monthly-cashflow"
+          className="group card-hover bg-white p-5 rounded-2xl border border-slate-200 hover:border-slate-300 shadow-2xs"
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold text-slate-700 uppercase tracking-wider">
+              Monthly Baseline
+            </span>
+            <div className="card-icon w-9 h-9 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center">
+              <Calendar className="w-5 h-5" />
+            </div>
+          </div>
+          <div className="mt-2 text-sm font-bold text-slate-900 space-y-0.5">
+            <div>In: {formatCurrency(projection.monthlyIncomeUsed, currency)}</div>
+            <div className="text-rose-700">Out: {formatCurrency(projection.monthlyExpenseUsed, currency)}</div>
+          </div>
+          <p className="mt-1 text-[11px] text-slate-600">
+            Includes active recurring bills
+          </p>
+        </div>
+
+        <div
+          id="card-projected-wealth"
+          className="group card-hover bg-white p-5 rounded-2xl border-2 border-emerald-300 hover:border-emerald-400 shadow-2xs"
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold text-emerald-800 uppercase tracking-wider">
+              Net Worth (Year {projection.horizonYears})
+            </span>
+            <div className="card-icon w-9 h-9 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center">
+              <Trophy className="w-5 h-5" />
+            </div>
+          </div>
+          <div className="mt-2">
+            <span className="text-2xl sm:text-3xl font-black text-emerald-700 font-outfit">
+              {formatCurrency(projection.finalNominalNetWorth, currency)}
             </span>
           </div>
           <p className="mt-1 text-xs text-slate-700">
-            Your invested wealth could cover{' '}
-            <span className="font-bold text-indigo-700">
-              {((finalYearData.investedWealth / Math.max(finalYearData.cumulativeExpenses, 1)) * 100).toFixed(0)}%
-            </span>{' '}
-            of your lifetime expenses!
+            Nominal wealth @ {projection.investmentReturnRate}% return
+          </p>
+        </div>
+
+        <div
+          id="card-real-wealth"
+          className="group card-hover bg-white p-5 rounded-2xl border border-slate-200 hover:border-amber-300 shadow-2xs"
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold text-slate-700 uppercase tracking-wider">
+              Today&apos;s Purchasing Power
+            </span>
+            <div className="card-icon w-9 h-9 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center">
+              <TrendingUp className="w-5 h-5" />
+            </div>
+          </div>
+          <div className="mt-2">
+            <span className="text-2xl sm:text-3xl font-black text-slate-900 font-outfit">
+              {formatCurrency(projection.finalRealNetWorth, currency)}
+            </span>
+          </div>
+          <p className="mt-1 text-xs text-slate-600">
+            Adjusted for {projection.inflationRate}% annual inflation
           </p>
         </div>
       </div>
 
-      {/* Interactive Trajectory Visualization Chart */}
+      {/* Explicit 5, 10, and 20-Year Snapshots */}
+      <div
+        id="life-milestone-snapshots"
+        className="bg-white p-5 rounded-2xl border border-slate-200 shadow-2xs space-y-4"
+      >
+        <div>
+          <h3 className="text-base font-bold text-slate-900 font-outfit">
+            5, 10 &amp; 20-Year Wealth Snapshots
+          </h3>
+          <p className="text-xs text-slate-600">
+            Checkpoints comparing nominal projected net worth against inflation-adjusted value
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          {projection.snapshots.map((snap) => (
+            <div
+              key={snap.yearOffset}
+              id={`snapshot-year-${snap.yearOffset}`}
+              className="card-hover p-4 rounded-2xl bg-slate-50 border border-slate-200 hover:border-indigo-300 hover:bg-white space-y-2.5"
+            >
+              <div className="flex items-center justify-between">
+                <span className="px-2.5 py-1 rounded-lg bg-indigo-100 text-indigo-800 text-xs font-black">
+                  {snap.yearOffset}-Year Snapshot ({snap.calendarYear})
+                </span>
+                <span className="text-[11px] font-bold text-slate-600">
+                  {snap.milestonesReachedCount} goal{snap.milestonesReachedCount === 1 ? '' : 's'} funded
+                </span>
+              </div>
+
+              <div>
+                <div className="text-[11px] font-semibold text-slate-600">Projected Net Worth</div>
+                <div className="text-xl font-black text-slate-900 font-outfit">
+                  {formatCurrency(snap.nominalNetWorth, currency)}
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-slate-200 flex items-center justify-between text-xs">
+                <span className="text-slate-600">In today&apos;s money:</span>
+                <span className="font-bold text-emerald-700">
+                  {formatCurrency(snap.realNetWorth, currency)}
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-slate-600">Annual living cost:</span>
+                <span className="font-semibold text-slate-800">
+                  {formatCurrency(snap.annualExpenseAtYear, currency)}
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Net Worth Trajectory Chart (1-60 Years) */}
       <div
         id="life-trajectory-chart-card"
         className="bg-white p-5 rounded-2xl border border-slate-200 shadow-2xs space-y-4"
@@ -568,145 +603,45 @@ export const LifeTracker: React.FC<LifeTrackerProps> = ({
           <div>
             <h3 className="text-base font-bold text-slate-900 font-outfit flex items-center gap-2">
               <TrendingUp className="w-5 h-5 text-emerald-600" />
-              <span>Life Progress Visualization Curve (Year 1 to Year {lifeSpanYears})</span>
+              <span>Net Worth Over Time (0 to {projection.horizonYears} Years)</span>
             </h3>
-            <p className="text-xs text-slate-700">
-              Watch how your wealth outpaces linear expenses through consistent saving & compound growth
+            <p className="text-xs text-slate-600">
+              Nominal net worth vs. inflation-adjusted purchasing power
             </p>
           </div>
-
-          <div className="flex flex-wrap items-center gap-3 text-xs">
-            <div className="flex items-center gap-1.5">
-              <div className="w-3.5 h-3.5 rounded-full bg-emerald-500" />
-              <span className="font-semibold text-slate-700">Invested Wealth</span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <div className="w-3.5 h-3.5 rounded-full bg-indigo-400" />
-              <span className="font-semibold text-slate-700">Cash Saved</span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <div className="w-3.5 h-3.5 rounded-full bg-rose-400" />
-              <span className="font-semibold text-slate-700">Living Expenses</span>
-            </div>
-          </div>
-        </div>
-
-        {/* SVG Multi-Line Chart */}
-        <div className="h-64 sm:h-72 w-full pt-4 relative">
-          <svg className="w-full h-full overflow-visible" viewBox="0 0 100 100" preserveAspectRatio="none">
-            {/* Grid horizontal lines */}
-            {[20, 40, 60, 80].map((y) => (
-              <line
-                key={y}
-                x1="0"
-                y1={y}
-                x2="100"
-                y2={y}
-                stroke="#E2E8F0"
-                strokeWidth="0.5"
-                strokeDasharray="2,2"
-              />
-            ))}
-
-            {/* Path 1: Cumulative Expenses (Rose) */}
-            <path
-              d={trajectory.reduce((acc, pt, i) => {
-                const x = (i / Math.max(trajectory.length - 1, 1)) * 100;
-                const y = 100 - (pt.cumulativeExpenses / maxChartValue) * 90;
-                return `${acc} ${i === 0 ? 'M' : 'L'} ${x} ${Math.max(y, 5)}`;
-              }, '')}
-              fill="none"
-              stroke="#F43F5E"
-              strokeWidth="2.5"
-              strokeLinecap="round"
-            />
-
-            {/* Path 2: Cash Savings (Indigo) */}
-            <path
-              d={trajectory.reduce((acc, pt, i) => {
-                const x = (i / Math.max(trajectory.length - 1, 1)) * 100;
-                const y = 100 - (pt.cashSavings / maxChartValue) * 90;
-                return `${acc} ${i === 0 ? 'M' : 'L'} ${x} ${Math.max(y, 5)}`;
-              }, '')}
-              fill="none"
-              stroke="#818CF8"
-              strokeWidth="2"
-              strokeDasharray="4,2"
-            />
-
-            {/* Path 3: Invested Wealth (Emerald with gradient) */}
-            <path
-              d={trajectory.reduce((acc, pt, i) => {
-                const x = (i / Math.max(trajectory.length - 1, 1)) * 100;
-                const y = 100 - (pt.investedWealth / maxChartValue) * 90;
-                return `${acc} ${i === 0 ? 'M' : 'L'} ${x} ${Math.max(y, 5)}`;
-              }, '')}
-              fill="none"
-              stroke="#10B981"
-              strokeWidth="3.5"
-              strokeLinecap="round"
-            />
-          </svg>
-
-          {/* X Axis Year Labels */}
-          <div className="flex justify-between text-[11px] text-slate-600 font-semibold mt-3 pt-2 border-t border-slate-200">
-            <span>Year 1</span>
-            {lifeSpanYears > 5 && <span>Year {Math.round(lifeSpanYears / 2)}</span>}
-            <span>Year {lifeSpanYears}</span>
-          </div>
-        </div>
-      </div>
-
-      {/* Child-Friendly Compound Savings Simulator */}
-      <div
-        id="compound-simulator-card"
-        className="bg-gradient-to-r from-emerald-50 via-teal-50 to-cyan-50 p-5 rounded-2xl border-2 border-emerald-200 shadow-2xs space-y-4"
-      >
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <h3 className="text-base font-black text-emerald-950 font-outfit flex items-center gap-2">
-              <Zap className="w-5 h-5 text-amber-500 fill-amber-500" />
-              <span>Child-Friendly Wealth Magic Simulator: "The Power of ₹1,000 / $15"</span>
-            </h3>
-            <p className="text-xs text-emerald-800">
-              Drag the booster to see how saving just a tiny bit extra per month multiplies into a fortune!
-            </p>
-          </div>
-          <div className="text-right">
-            <span className="text-xs text-emerald-800 font-bold">Extra Monthly Boost:</span>
-            <div className="text-lg font-black text-emerald-900 font-outfit">
-              +{formatCurrency(extraMonthlySave, currency)} / month
-            </div>
-          </div>
-        </div>
-
-        <div className="space-y-2">
-          <input
-            id="extra-savings-booster-slider"
-            type="range"
-            min={0}
-            max={currency === 'INR' ? 10000 : 150}
-            step={currency === 'INR' ? 500 : 5}
-            value={extraMonthlySave}
-            onChange={(e) => setExtraMonthlySave(parseFloat(e.target.value))}
-            className="w-full accent-emerald-600 cursor-pointer h-2 bg-emerald-200 rounded-lg"
-          />
-          <div className="flex justify-between text-[11px] text-emerald-700 font-bold">
-            <span>₹0 / $0</span>
-            <span>
-              {extraMonthlySave > 0
-                ? `In ${lifeSpanYears} years, this habit generates an additional ${formatCurrency(
-                    ((extraMonthlySave * 12) * ((Math.pow(1 + returnRate / 100, lifeSpanYears) - 1) / (returnRate / 100))),
-                    currency
-                  )}`
-                : 'Slide right to add an extra monthly saving boost'}
+          <div className="flex flex-wrap items-center gap-4 text-xs font-semibold">
+            <span className="inline-flex items-center gap-1.5 text-emerald-700">
+              <span className="w-3 h-3 rounded-xs bg-emerald-500 inline-block" /> Nominal Net Worth
             </span>
-            <span>{formatCurrency(currency === 'INR' ? 10000 : 150, currency)}</span>
+            <span className="inline-flex items-center gap-1.5 text-indigo-700">
+              <span className="w-3 h-3 rounded-xs bg-indigo-500 inline-block" /> Today&apos;s Purchasing Power
+            </span>
           </div>
         </div>
+
+        {!hasChartData ? (
+          <div className="py-12 px-4 text-center flex flex-col items-center justify-center space-y-2.5 border border-dashed border-slate-200 rounded-2xl bg-slate-50/50">
+            <div className="w-11 h-11 rounded-2xl bg-slate-100 text-slate-500 flex items-center justify-center">
+              <TrendingUp className="w-5 h-5 stroke-[1.5]" />
+            </div>
+            <p className="text-xs text-slate-600 max-w-md mx-auto">
+              Add transactions, monthly income in Profile, or starting net worth to plot your 1 to 60-year net worth trajectory.
+            </p>
+          </div>
+        ) : (
+          <Suspense fallback={<ChartSkeleton heightClass="h-72" label="Loading net worth trajectory chart..." />}>
+            <LifeTrajectoryChart
+              series={projection.series}
+              horizonYears={projection.horizonYears}
+              currency={currency}
+              finalNominalNetWorth={projection.finalNominalNetWorth}
+              finalRealNetWorth={projection.finalRealNetWorth}
+            />
+          </Suspense>
+        )}
       </div>
 
-      {/* Life Milestones Roadmap (1 Year to 60 Years) */}
+      {/* Life Milestones Roadmap */}
       <div
         id="life-milestones-section"
         className="bg-white p-5 rounded-2xl border border-slate-200 shadow-2xs space-y-4"
@@ -715,45 +650,51 @@ export const LifeTracker: React.FC<LifeTrackerProps> = ({
           <div>
             <h3 className="text-base font-bold text-slate-900 font-outfit flex items-center gap-2">
               <Target className="w-5 h-5 text-indigo-600" />
-              <span>Life Milestones Roadmap (1 Year to 60 Years)</span>
+              <span>Goal Milestones Roadmap</span>
             </h3>
             <p className="text-xs text-slate-700">
-              Track your savings goals for life stages (Vacation, Car, Home, College, Retirement)
+              Track Emergency Fund, Home Down Payment, Retirement, and custom milestones against inflation-adjusted targets
             </p>
           </div>
 
           <button
             id="btn-add-milestone"
             type="button"
-            onClick={() => setShowAddMilestoneModal(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold border border-indigo-200 transition cursor-pointer"
+            onClick={() => {
+              setNewAmount(currency === 'INR' ? '500000' : '10000');
+              setShowAddMilestoneModal(true);
+            }}
+            className="group btn-lift inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold border border-indigo-200 transition cursor-pointer whitespace-nowrap"
           >
-            <Plus className="w-4 h-4" />
+            <Plus className="w-4 h-4 icon-plus-spin" />
             <span>Add Life Milestone</span>
           </button>
         </div>
 
-        {/* Milestone Cards */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {milestones.map((m) => {
-            const targetAmount = currency === 'INR' ? m.targetAmountINR : m.targetAmountUSD;
-            const projectedWealthAtYear = trajectory[Math.min(m.targetYears - 1, trajectory.length - 1)]?.investedWealth || 0;
-            const isAchievable = projectedWealthAtYear >= targetAmount;
-            const progressPercent = Math.min(Math.round((projectedWealthAtYear / targetAmount) * 100), 100);
+          {projection.milestoneStatuses.map((item) => {
+            const m = item.milestone;
+            const progressPercent = safePercentage(
+              item.projectedNominalAtTargetYear,
+              item.inflationAdjustedTarget,
+              100
+            );
+            const monthsToGoal = Math.max(m.targetYears * 12, 1);
+            const isFunded = item.status === 'achieved' || item.status === 'on_track';
 
             return (
               <div
                 key={m.id}
                 id={`milestone-card-${m.id}`}
-                className="p-4 rounded-xl border border-slate-200 hover:border-slate-300 bg-white transition space-y-3"
+                className="group card-hover p-4 rounded-xl border border-slate-200 hover:border-indigo-300 bg-white transition space-y-3"
               >
-                <div className="flex items-start justify-between">
-                  <div className="flex items-center gap-2.5">
-                    <div className="p-2.5 bg-indigo-50/70 text-indigo-700 rounded-xl border border-indigo-100/60 shrink-0">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="card-icon p-2.5 bg-indigo-50/70 text-indigo-700 rounded-xl border border-indigo-100/60 shrink-0">
                       <MilestoneIcon iconKey={m.emoji || m.category} size="md" />
                     </div>
-                    <div>
-                      <h4 className="text-sm font-bold text-slate-900 leading-tight">
+                    <div className="min-w-0">
+                      <h4 className="text-sm font-bold text-slate-900 leading-tight truncate">
                         {m.title}
                       </h4>
                       <span className="text-[11px] text-slate-700 font-medium">
@@ -763,21 +704,26 @@ export const LifeTracker: React.FC<LifeTrackerProps> = ({
                   </div>
 
                   <span
-                    className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
-                      isAchievable
-                        ? 'bg-emerald-100 text-emerald-800'
-                        : 'bg-amber-100 text-amber-800'
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-black shrink-0 ${
+                      isFunded
+                        ? 'bg-emerald-100 text-emerald-900'
+                        : 'bg-amber-100 text-amber-900'
                     }`}
                   >
-                    {isAchievable ? (
-                      <span className="inline-flex items-center gap-1 text-emerald-800">
-                        <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                    {item.status === 'achieved' ? (
+                      <span className="inline-flex items-center gap-1 text-emerald-900">
+                        <CheckCircle2 className="w-3 h-3 text-emerald-700" aria-hidden="true" />
+                        <span>Funded Now</span>
+                      </span>
+                    ) : item.status === 'on_track' ? (
+                      <span className="inline-flex items-center gap-1 text-emerald-900">
+                        <CheckCircle2 className="w-3 h-3 text-emerald-700" aria-hidden="true" />
                         <span>On Track</span>
                       </span>
                     ) : (
-                      <span className="inline-flex items-center gap-1 text-amber-800">
-                        <Clock className="w-3 h-3 text-amber-600" />
-                        <span>In Progress</span>
+                      <span className="inline-flex items-center gap-1 text-amber-900">
+                        <ShieldAlert className="w-3 h-3 text-amber-700" aria-hidden="true" />
+                        <span>Shortfall</span>
                       </span>
                     )}
                   </span>
@@ -785,36 +731,52 @@ export const LifeTracker: React.FC<LifeTrackerProps> = ({
 
                 <div>
                   <div className="flex justify-between text-xs mb-1">
-                    <span className="text-slate-700">Target Cost:</span>
+                    <span className="text-slate-700">Today&apos;s Target:</span>
                     <span className="font-bold text-slate-900">
-                      {formatCurrency(targetAmount, currency)}
+                      {formatCurrency(item.targetToday, currency)}
                     </span>
                   </div>
-                  {/* Progress bar */}
+                  <div className="flex justify-between text-[11px] text-slate-600 mb-1.5">
+                    <span>Inflation-adjusted (Yr {m.targetYears}):</span>
+                    <span className="font-semibold">
+                      {formatCurrency(item.inflationAdjustedTarget, currency)}
+                    </span>
+                  </div>
                   <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
                     <div
-                      style={{ width: `${progressPercent}%` }}
+                      style={{ width: `${Math.min(100, progressPercent)}%` }}
                       className={`h-full rounded-full ${
-                        isAchievable ? 'bg-emerald-500' : 'bg-indigo-500'
+                        isFunded ? 'bg-emerald-500' : 'bg-indigo-500'
                       }`}
                     />
                   </div>
                   <div className="flex justify-between text-[10px] text-slate-600 mt-1">
-                    <span>Projected at Yr {m.targetYears}: {formatCurrency(projectedWealthAtYear, currency)}</span>
-                    <span className="font-bold">{progressPercent}%</span>
+                    <span>
+                      Projected Yr {m.targetYears}: {formatCurrency(item.projectedNominalAtTargetYear, currency)}
+                    </span>
+                    <span className="font-bold">{Math.round(progressPercent)}%</span>
                   </div>
                 </div>
 
                 <div className="pt-2 border-t border-slate-100 flex justify-between items-center text-[11px]">
-                  <span className="text-slate-700">
-                    {isAchievable
-                      ? 'Fully funded ahead of time!'
-                      : `Needs ~${formatCurrency(Math.max((targetAmount - projectedWealthAtYear) / (m.targetYears * 12), 10), currency)}/mo boost`}
+                  <span className="text-slate-700 inline-flex items-center gap-1">
+                    <Clock className="w-3 h-3 text-slate-500" aria-hidden="true" />
+                    {item.estimatedYearReached !== null
+                      ? `Est. reached in Year ${item.estimatedYearReached}`
+                      : `Needs ~${formatCurrency(
+                          Math.max(
+                            (item.inflationAdjustedTarget - item.projectedNominalAtTargetYear) /
+                              monthsToGoal,
+                            10
+                          ),
+                          currency
+                        )}/mo extra`}
                   </span>
                   <button
                     type="button"
                     onClick={() => handleDeleteMilestone(m.id)}
-                    className="text-slate-600 hover:text-rose-600 text-xs font-semibold cursor-pointer"
+                    aria-label={`Remove ${m.title}`}
+                    className="text-slate-700 hover:text-rose-700 text-xs font-semibold cursor-pointer"
                   >
                     Remove
                   </button>
@@ -827,73 +789,83 @@ export const LifeTracker: React.FC<LifeTrackerProps> = ({
 
       {/* Add Milestone Modal */}
       {showAddMilestoneModal && (
-        <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
-            <h3 className="text-lg font-bold text-slate-900 font-outfit">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="modal-add-milestone-title"
+          className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 z-50"
+        >
+          <div className="bg-white rounded-2xl max-w-md w-full max-h-[92vh] overflow-y-auto p-5 sm:p-6 shadow-2xl space-y-4">
+            <h3 id="modal-add-milestone-title" className="text-lg font-bold text-slate-900 font-outfit">
               Add New Life Milestone Goal
             </h3>
             <form onSubmit={handleCreateMilestone} className="space-y-3">
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
+                <label htmlFor="input-milestone-title" className="block text-xs font-bold text-slate-700 mb-1">
                   Milestone Name
                 </label>
                 <input
+                  id="input-milestone-title"
                   type="text"
-                  placeholder="e.g. Master's Degree, Dream Cabin, Wedding"
+                  placeholder="e.g. Emergency Fund, Home Down Payment"
                   value={newTitle}
                   onChange={(e) => setNewTitle(e.target.value)}
-                  className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-indigo-600"
                   required
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                  <label htmlFor="input-milestone-years" className="block text-xs font-bold text-slate-700 mb-1">
                     Target Year (1 to 60)
                   </label>
                   <input
+                    id="input-milestone-years"
                     type="number"
                     min={1}
                     max={60}
                     value={newYears}
-                    onChange={(e) => setNewYears(parseInt(e.target.value, 10))}
-                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    onChange={(e) => setNewYears(parseInt(e.target.value, 10) || 1)}
+                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-indigo-600"
                     required
                   />
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                  <label htmlFor="select-milestone-category" className="block text-xs font-bold text-slate-700 mb-1">
                     Goal Category
                   </label>
                   <select
+                    id="select-milestone-category"
+                    aria-label="Goal Category"
                     value={newEmoji}
                     onChange={(e) => setNewEmoji(e.target.value)}
-                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-600"
                   >
                     <option value="ShieldCheck">Safety / Emergency Fund</option>
                     <option value="Home">Real Estate / Home</option>
-                    <option value="Plane">Travel & Vacation</option>
+                    <option value="Plane">Travel &amp; Vacation</option>
                     <option value="Car">Vehicle Purchase</option>
                     <option value="GraduationCap">Higher Education</option>
-                    <option value="Gem">Wedding & Celebration</option>
-                    <option value="Baby">Family & Childcare</option>
+                    <option value="Gem">Wedding &amp; Celebration</option>
+                    <option value="Baby">Family &amp; Childcare</option>
                     <option value="Compass">Financial Freedom / Retirement</option>
                   </select>
                 </div>
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Estimated Cost ({currency})
+                <label htmlFor="input-milestone-amount" className="block text-xs font-bold text-slate-700 mb-1">
+                  Estimated Target ({currency})
                 </label>
                 <input
+                  id="input-milestone-amount"
                   type="number"
                   min={100}
                   value={newAmount}
                   onChange={(e) => setNewAmount(e.target.value)}
-                  className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-indigo-600"
                   required
                 />
               </div>
@@ -902,13 +874,14 @@ export const LifeTracker: React.FC<LifeTrackerProps> = ({
                 <button
                   type="button"
                   onClick={() => setShowAddMilestoneModal(false)}
-                  className="px-3 py-2 text-xs rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold cursor-pointer"
+                  className="btn-lift px-3 py-2 text-xs rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-semibold cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
+                  id="btn-save-milestone"
                   type="submit"
-                  className="px-4 py-2 text-xs rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold cursor-pointer"
+                  className="btn-cta px-4 py-2 text-xs rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white font-bold cursor-pointer"
                 >
                   Save Milestone
                 </button>

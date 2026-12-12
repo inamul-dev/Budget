@@ -23,6 +23,12 @@ import {
   Banknote,
   Coins,
   Receipt,
+  Repeat,
+  Smartphone,
+  ShoppingBasket,
+  Briefcase,
+  Percent,
+  Wallet,
   LucideIcon,
 } from 'lucide-react';
 import { Category } from '../types';
@@ -37,22 +43,34 @@ interface CategoryIconProps {
 }
 
 const CATEGORY_ICONS: Record<string, LucideIcon> = {
-  'Food & Dining': Utensils,
+  Groceries: ShoppingBasket,
+  Rent: Home,
   'Housing & Rent': Home,
-  'Shopping': ShoppingBag,
-  'Transportation': Car,
-  'Entertainment': Film,
+  'Food & Dining': Utensils,
+  'EMI & Loans': Landmark,
+  Insurance: ShieldCheck,
+  'SIP & Investments': TrendingUp,
+  Subscriptions: Repeat,
+  'UPI Transfers': Smartphone,
   'Bills & Utilities': Zap,
+  Transportation: Car,
+  Shopping: ShoppingBag,
   'Health & Medical': HeartPulse,
-  'Education': GraduationCap,
+  Education: GraduationCap,
+  Entertainment: Film,
+  Salary: BadgeDollarSign,
   'Salary & Income': BadgeDollarSign,
-  'Other': Package,
+  Freelance: Briefcase,
+  Interest: Percent,
+  'Other Income': Wallet,
+  Other: Package,
 };
 
-const ICON_NAME_MAP: Record<string, LucideIcon> = {
+export const ICON_NAME_MAP: Record<string, LucideIcon> = {
   Utensils,
   Home,
   ShoppingBag,
+  ShoppingBasket,
   Car,
   Film,
   Zap,
@@ -74,30 +92,46 @@ const ICON_NAME_MAP: Record<string, LucideIcon> = {
   Banknote,
   Coins,
   Receipt,
-  // Fallbacks for previous emoji characters if passed dynamically
-  '🍕': Utensils,
-  '🏠': Home,
-  '🛍️': ShoppingBag,
-  '🚗': Car,
-  '🎮': Film,
-  '⚡': Zap,
-  '💊': HeartPulse,
-  '📚': GraduationCap,
-  '📦': Package,
-  '💵': BadgeDollarSign,
-  '🏦': Building2,
-  '💳': CreditCard,
-  '🏛️': Landmark,
-  '🛡️': ShieldCheck,
-  '✈️': Plane,
-  '🚙': Car,
-  '🏡': Home,
-  '🎓': GraduationCap,
-  '🌴': Compass,
-  '🎯': Target,
-  '💍': Gem,
-  '👶': Baby,
+  Repeat,
+  Smartphone,
+  Briefcase,
+  Percent,
+  Wallet,
 };
+
+export const CUSTOM_CATEGORY_ICON_OPTIONS: Array<{ id: string; label: string }> = [
+  { id: 'ShoppingBasket', label: 'Groceries' },
+  { id: 'Utensils', label: 'Dining' },
+  { id: 'Home', label: 'Home' },
+  { id: 'Landmark', label: 'Loan / EMI' },
+  { id: 'ShieldCheck', label: 'Insurance' },
+  { id: 'TrendingUp', label: 'Investments' },
+  { id: 'Repeat', label: 'Subscriptions' },
+  { id: 'Smartphone', label: 'UPI / Mobile' },
+  { id: 'Zap', label: 'Utilities' },
+  { id: 'Car', label: 'Transport' },
+  { id: 'ShoppingBag', label: 'Shopping' },
+  { id: 'HeartPulse', label: 'Health' },
+  { id: 'GraduationCap', label: 'Education' },
+  { id: 'Plane', label: 'Travel' },
+  { id: 'BadgeDollarSign', label: 'Income' },
+  { id: 'Briefcase', label: 'Freelance' },
+  { id: 'Coins', label: 'Savings' },
+  { id: 'Package', label: 'General' },
+];
+
+export const CUSTOM_CATEGORY_COLOR_OPTIONS: string[] = [
+  '#059669',
+  '#0284C7',
+  '#F97316',
+  '#E11D48',
+  '#7C3AED',
+  '#0D9488',
+  '#D97706',
+  '#2563EB',
+  '#EC4899',
+  '#475569',
+];
 
 const SIZE_MAP = {
   xs: 'w-3 h-3',
@@ -162,46 +196,25 @@ export const MilestoneIcon: React.FC<{
   let Icon = Target;
 
   const key = iconKey || category || '';
-  if (key.includes('Safety') || key.includes('🛡️') || key.includes('Emergency') || key === 'ShieldCheck') {
+  if (key.includes('Safety') || key.includes('Emergency') || key === 'ShieldCheck') {
     Icon = ShieldCheck;
-  } else if (key.includes('Vacation') || key.includes('✈️') || key.includes('Travel') || key === 'Plane') {
+  } else if (key.includes('Vacation') || key.includes('Travel') || key === 'Plane') {
     Icon = Plane;
-  } else if (key.includes('Vehicle') || key.includes('🚙') || key.includes('🚗') || key.includes('Car') || key === 'Car') {
+  } else if (key.includes('Vehicle') || key.includes('Car') || key === 'Car') {
     Icon = Car;
-  } else if (key.includes('Home') || key.includes('🏡') || key.includes('House') || key === 'Home') {
+  } else if (key.includes('Home') || key.includes('House') || key === 'Home') {
     Icon = Home;
-  } else if (key.includes('Education') || key.includes('🎓') || key.includes('College') || key === 'GraduationCap') {
+  } else if (key.includes('Education') || key.includes('College') || key === 'GraduationCap') {
     Icon = GraduationCap;
-  } else if (key.includes('Freedom') || key.includes('🌴') || key.includes('Retirement') || key === 'Compass') {
+  } else if (key.includes('Freedom') || key.includes('Retirement') || key === 'Compass') {
     Icon = Compass;
-  } else if (key.includes('Wedding') || key.includes('💍') || key === 'Gem') {
+  } else if (key.includes('Wedding') || key === 'Gem') {
     Icon = Gem;
-  } else if (key.includes('Baby') || key.includes('👶') || key === 'Baby') {
+  } else if (key.includes('Baby') || key === 'Baby') {
     Icon = Baby;
   }
 
   const sizeClass = size === 'sm' ? 'w-4 h-4' : size === 'lg' ? 'w-6 h-6' : 'w-5 h-5';
-
-  return <Icon className={`${sizeClass} ${className}`} aria-hidden="true" />;
-};
-
-export const BankIcon: React.FC<{
-  logoKey?: string;
-  className?: string;
-  size?: 'sm' | 'md' | 'lg';
-}> = ({ logoKey, className = '', size = 'md' }) => {
-  let Icon = Building2;
-  const key = (logoKey || '').toLowerCase();
-
-  if (key.includes('card') || key.includes('chase') || key.includes('credit')) {
-    Icon = CreditCard;
-  } else if (key.includes('state') || key.includes('sbi') || key.includes('landmark') || key.includes('central')) {
-    Icon = Landmark;
-  } else if (key.includes('cash') || key.includes('pocket')) {
-    Icon = Banknote;
-  }
-
-  const sizeClass = size === 'sm' ? 'w-3.5 h-3.5' : size === 'lg' ? 'w-5 h-5' : 'w-4 h-4';
 
   return <Icon className={`${sizeClass} ${className}`} aria-hidden="true" />;
 };

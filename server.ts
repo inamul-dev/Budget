@@ -1,17 +1,424 @@
-import express from 'express';
+import compression from 'compression';
+import express, { Request, Response, NextFunction } from 'express';
+import fs from 'fs';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import dotenv from 'dotenv';
+import { createAuthRouter, defaultVerifyFirebaseToken } from './server/auth';
+import { createAARouter } from './server/aa/router';
 
 dotenv.config();
 
 const app = express();
 const PORT = 3000;
 
-app.use(express.json());
+// Enable gzip / deflate HTTP compression for JS, CSS, HTML, JSON, SVG, XML assets
+app.use(compression());
 
-// Lazy-initialized Gemini instance
+// Sanitization helpers (server-side enforcement)
+const CONTROL_CHARS_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
+const HTML_TAG_RE = /<\/?[^>]+(>|$)/g;
+const SAFE_HOST_RE = /^[a-zA-Z0-9.-]+(:\d{1,5})?$/;
+const SAFE_PATH_RE = /^\/[a-zA-Z0-9/_-]*$/;
+
+function sanitizeText(val: unknown, maxLen = 300): string {
+  if (typeof val !== 'string') return '';
+  return val
+    .replace(CONTROL_CHARS_RE, '')
+    .replace(HTML_TAG_RE, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function sanitizeNumber(val: unknown, fallback = 0, min = 0, max = 1e11): number {
+  const num = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, num));
+}
+
+function escapeHtmlAttr(val: string): string {
+  return val
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function resolveSeoContext(req: Request): {
+  origin: string;
+  canonicalUrl: string;
+  ogImageUrl: string;
+  robotsContent: 'index, follow' | 'noindex, nofollow';
+  isStagingOrPreview: boolean;
+} {
+  const configuredOrigin = (process.env.CANONICAL_ORIGIN || process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  let origin = '';
+  let hostname = '';
+
+  if (configuredOrigin && /^https?:\/\/[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(configuredOrigin)) {
+    origin = configuredOrigin;
+    try {
+      hostname = new URL(configuredOrigin).hostname.toLowerCase();
+    } catch {
+      hostname = '';
+    }
+  } else {
+    const rawHostHeader = req.headers['x-forwarded-host'] || req.headers.host || '';
+    const candidateHost = (Array.isArray(rawHostHeader) ? rawHostHeader[0] : rawHostHeader)
+      .split(',')[0]
+      .trim();
+    if (SAFE_HOST_RE.test(candidateHost)) {
+      hostname = candidateHost.split(':')[0].toLowerCase();
+      const rawProto = req.headers['x-forwarded-proto'];
+      const protoHeader = (Array.isArray(rawProto) ? rawProto[0] : rawProto || '')
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      const isLocal = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '0.0.0.0';
+      const proto = protoHeader === 'http' || protoHeader === 'https' ? protoHeader : isLocal ? 'http' : 'https';
+      origin = `${proto}://${candidateHost}`;
+    }
+  }
+
+  const appEnv = (process.env.APP_ENV || '').toLowerCase();
+  const vercelEnv = (process.env.VERCEL_ENV || '').toLowerCase();
+  const isPreviewHost =
+    !hostname ||
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname === '0.0.0.0' ||
+    hostname.startsWith('ais-dev-') ||
+    hostname.startsWith('ais-pre-') ||
+    /(^|\.)(staging|preview|dev|test)(\.|-|$)/i.test(hostname);
+
+  const isStagingOrPreview =
+    process.env.ALLOW_INDEXING === 'false' ||
+    appEnv === 'staging' ||
+    appEnv === 'preview' ||
+    vercelEnv === 'preview' ||
+    (process.env.ALLOW_INDEXING !== 'true' && isPreviewHost);
+
+  const robotsContent = isStagingOrPreview ? 'noindex, nofollow' : 'index, follow';
+  const rawPath = req.path || '/';
+  const safePath = SAFE_PATH_RE.test(rawPath) ? rawPath : '/';
+  const canonicalUrl = origin ? `${origin}${safePath}` : safePath;
+  const ogImageUrl = origin ? `${origin}/og-image.png` : '/og-image.png';
+
+  return {
+    origin,
+    canonicalUrl,
+    ogImageUrl,
+    robotsContent,
+    isStagingOrPreview,
+  };
+}
+
+function injectSeoIntoHtml(html: string, req: Request): { html: string; robotsContent: string } {
+  const seo = resolveSeoContext(req);
+  const safeCanonical = escapeHtmlAttr(seo.canonicalUrl);
+  const safeOgImage = escapeHtmlAttr(seo.ogImageUrl);
+  const safeOriginOrRoot = escapeHtmlAttr(seo.origin || '/');
+
+  const transformed = html
+    .replace(/<meta name="robots" content="[^"]*"\s*\/?>/i, `<meta name="robots" content="${seo.robotsContent}" />`)
+    .replace(/<link rel="canonical" href="[^"]*"\s*\/?>/i, `<link rel="canonical" href="${safeCanonical}" />`)
+    .replace(/<meta property="og:url" content="[^"]*"\s*\/?>/i, `<meta property="og:url" content="${safeCanonical}" />`)
+    .replace(/<meta property="og:image" content="[^"]*"\s*\/?>/i, `<meta property="og:image" content="${safeOgImage}" />`)
+    .replace(/<meta name="twitter:image" content="[^"]*"\s*\/?>/i, `<meta name="twitter:image" content="${safeOgImage}" />`)
+    .replace(/"url":\s*"[^"]*"/, `"url": "${safeOriginOrRoot}"`);
+
+  return { html: transformed, robotsContent: seo.robotsContent };
+}
+
+// Sliding-window in-memory rate limiter
+function createRateLimiter(options: { windowMs: number; maxRequests: number; label: string }) {
+  const hits = new Map<string, number[]>();
+
+  return (req: Request, res: Response, next: NextFunction) => {
+    const ip =
+      (req.headers['x-forwarded-for'] as string | undefined)?.split(',')[0]?.trim() ||
+      req.ip ||
+      'unknown';
+    const now = Date.now();
+    const windowStart = now - options.windowMs;
+    const timestamps = (hits.get(ip) || []).filter((t) => t > windowStart);
+
+    if (timestamps.length >= options.maxRequests) {
+      const oldest = timestamps[0] || now;
+      const retryAfterSec = Math.max(1, Math.ceil((oldest + options.windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      return res.status(429).json({
+        success: false,
+        message: `Too many ${options.label} requests. Please wait ${retryAfterSec} seconds and try again.`,
+      });
+    }
+
+    timestamps.push(now);
+    hits.set(ip, timestamps);
+
+    // Periodic cleanup of stale IP entries
+    if (hits.size > 1000) {
+      for (const [key, list] of hits.entries()) {
+        if (list.every((t) => t <= windowStart)) {
+          hits.delete(key);
+        }
+      }
+    }
+
+    next();
+  };
+}
+
+const aiRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 20,
+  label: 'AI insight',
+});
+
+const apiRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 60,
+  label: 'API',
+});
+
+// Security Middleware: Force HTTPS & Strict Headers
+app.use((req, res, next) => {
+  const proto = req.headers['x-forwarded-proto'];
+  if (proto && proto !== 'https' && process.env.NODE_ENV === 'production') {
+    const safeHost = typeof req.headers.host === 'string' && SAFE_HOST_RE.test(req.headers.host) ? req.headers.host : '';
+    if (safeHost) {
+      return res.redirect(301, `https://${safeHost}${req.url}`);
+    }
+  }
+
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (process.env.NODE_ENV === 'production') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
+  }
+  next();
+});
+
+// Strict request size limit (16 KB) on JSON bodies + rawBody capture for signed webhooks
+app.use(
+  express.json({
+    limit: '16kb',
+    verify: (req, _res, buf) => {
+      (req as any).rawBody = buf.toString('utf8');
+    },
+  })
+);
+
+// JSON body parse & payload-too-large error handler
+app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
+  if (!err) return next();
+  if (err.type === 'entity.too.large' || err.status === 413) {
+    return res.status(413).json({
+      success: false,
+      message: 'Request payload is too large. Send summarized metrics only (max 16 KB).',
+    });
+  }
+  if (err instanceof SyntaxError && 'body' in err) {
+    return res.status(400).json({
+      success: false,
+      message: 'Malformed JSON request body.',
+    });
+  }
+  next(err);
+});
+
+// Dynamic robots.txt endpoint (staging & preview environments block indexing)
+app.get('/robots.txt', (req, res) => {
+  const seo = resolveSeoContext(req);
+  res.type('text/plain');
+  res.setHeader('X-Robots-Tag', seo.robotsContent);
+  if (seo.isStagingOrPreview) {
+    return res.send('User-agent: *\nDisallow: /\n');
+  }
+  const sitemapLine = seo.origin ? `Sitemap: ${seo.origin}/sitemap.xml\n` : '';
+  return res.send(`User-agent: *\nAllow: /\nDisallow: /api/\n${sitemapLine}`);
+});
+
+// Dynamic sitemap.xml endpoint
+app.get('/sitemap.xml', (req, res) => {
+  const seo = resolveSeoContext(req);
+  const origin = seo.origin;
+  const today = new Date().toISOString().split('T')[0];
+  res.type('application/xml');
+  res.setHeader('X-Robots-Tag', seo.robotsContent);
+  res.send(`<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>${origin}/</loc>
+    <lastmod>${today}</lastmod>
+    <changefreq>daily</changefreq>
+    <priority>1.0</priority>
+  </url>
+  <url>
+    <loc>${origin}/monthly</loc>
+    <lastmod>${today}</lastmod>
+    <changefreq>daily</changefreq>
+    <priority>0.8</priority>
+  </url>
+  <url>
+    <loc>${origin}/yearly</loc>
+    <lastmod>${today}</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.8</priority>
+  </url>
+  <url>
+    <loc>${origin}/life</loc>
+    <lastmod>${today}</lastmod>
+    <changefreq>monthly</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
+    <loc>${origin}/privacy</loc>
+    <lastmod>${today}</lastmod>
+    <changefreq>monthly</changefreq>
+    <priority>0.5</priority>
+  </url>
+  <url>
+    <loc>${origin}/terms</loc>
+    <lastmod>${today}</lastmod>
+    <changefreq>monthly</changefreq>
+    <priority>0.5</priority>
+  </url>
+</urlset>`);
+});
+
+// Privacy-Preserving First-Party Analytics Event Collector
+app.post('/api/analytics/event', apiRateLimiter, (req, res) => {
+  const eventName = sanitizeText(req.body?.eventName, 64);
+  if (!eventName) {
+    return res.status(400).json({ success: false, message: 'Valid eventName is required.' });
+  }
+  res.json({ success: true, recorded: true });
+});
+
+// Daily-cached USD <-> INR Exchange Rate Endpoint (free API with 24h cache + offline fallback)
+interface CachedExchangeRate {
+  base: 'USD';
+  target: 'INR';
+  rate: number;
+  date: string;
+  updatedAt: string;
+  fetchedAtMs: number;
+  source: string;
+  isLive: boolean;
+}
+
+const FX_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+let cachedFxRate: CachedExchangeRate | null = null;
+
+async function fetchJsonWithTimeout(url: string, timeoutMs = 4000): Promise<any> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function resolveDailyUsdToInrRate(): Promise<CachedExchangeRate> {
+  const now = Date.now();
+  const todayStr = new Date(now).toISOString().split('T')[0];
+
+  if (
+    cachedFxRate &&
+    cachedFxRate.date === todayStr &&
+    now - cachedFxRate.fetchedAtMs < FX_CACHE_TTL_MS &&
+    cachedFxRate.isLive
+  ) {
+    return cachedFxRate;
+  }
+
+  // Primary free no-key API: open.er-api.com
+  try {
+    const data = await fetchJsonWithTimeout('https://open.er-api.com/v6/latest/USD', 4000);
+    const rate = Number(data?.rates?.INR);
+    if (Number.isFinite(rate) && rate > 10 && rate < 500) {
+      const rounded = Math.round(rate * 10000) / 10000;
+      cachedFxRate = {
+        base: 'USD',
+        target: 'INR',
+        rate: rounded,
+        date: todayStr,
+        updatedAt: new Date(now).toISOString(),
+        fetchedAtMs: now,
+        source: 'ExchangeRate-API',
+        isLive: true,
+      };
+      return cachedFxRate;
+    }
+  } catch {
+    // Try secondary provider
+  }
+
+  // Secondary free no-key API: Frankfurter (ECB reference rates)
+  try {
+    const data = await fetchJsonWithTimeout('https://api.frankfurter.app/latest?from=USD&to=INR', 4000);
+    const rate = Number(data?.rates?.INR);
+    if (Number.isFinite(rate) && rate > 10 && rate < 500) {
+      const rounded = Math.round(rate * 10000) / 10000;
+      cachedFxRate = {
+        base: 'USD',
+        target: 'INR',
+        rate: rounded,
+        date: typeof data?.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(data.date) ? data.date : todayStr,
+        updatedAt: new Date(now).toISOString(),
+        fetchedAtMs: now,
+        source: 'Frankfurter (ECB)',
+        isLive: true,
+      };
+      return cachedFxRate;
+    }
+  } catch {
+    // Fallback below
+  }
+
+  if (cachedFxRate) {
+    return cachedFxRate;
+  }
+
+  cachedFxRate = {
+    base: 'USD',
+    target: 'INR',
+    rate: 85,
+    date: todayStr,
+    updatedAt: new Date(now).toISOString(),
+    fetchedAtMs: now,
+    source: 'Baseline Reference',
+    isLive: false,
+  };
+  return cachedFxRate;
+}
+
+app.get('/api/exchange-rate', apiRateLimiter, async (_req, res) => {
+  const fx = await resolveDailyUsdToInrRate();
+  res.json({
+    success: true,
+    base: fx.base,
+    target: fx.target,
+    rate: fx.rate,
+    date: fx.date,
+    updatedAt: fx.updatedAt,
+    source: fx.source,
+    isLive: fx.isLive,
+  });
+});
+
+// Lazy-initialized Gemini instance (server-side key only)
 let aiClient: GoogleGenAI | null = null;
 function getGeminiClient(): GoogleGenAI | null {
   if (!process.env.GEMINI_API_KEY) {
@@ -30,516 +437,291 @@ function getGeminiClient(): GoogleGenAI | null {
   return aiClient;
 }
 
-// Health check endpoint
-app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', hasGeminiKey: Boolean(process.env.GEMINI_API_KEY) });
+// Account Aggregator Provider & Router (authenticated via Firebase Bearer ID tokens + SQLite DB)
+const aaRouter = createAARouter(defaultVerifyFirebaseToken);
+
+// Health check endpoint (never exposes secrets)
+app.get('/api/health', (_req, res) => {
+  const aaStatus = (aaRouter as any).aaProviderStatus?.() || {
+    provider: 'setu',
+    configured: Boolean(
+      process.env.SETU_CLIENT_ID &&
+        process.env.SETU_CLIENT_SECRET &&
+        process.env.SETU_PRODUCT_INSTANCE_ID
+    ),
+  };
+  res.json({
+    status: 'ok',
+    hasGeminiKey: Boolean(process.env.GEMINI_API_KEY),
+    aaProvider: aaStatus.provider,
+    aaConfigured: aaStatus.configured,
+  });
 });
 
-// "Can I Afford This?" AI Buddy Endpoint
-app.post('/api/ai/can-i-afford', async (req, res) => {
-  try {
-    const {
-      itemName,
-      price,
-      currency = 'INR',
-      category,
-      categoryBudget = 0,
-      categorySpent = 0,
-      totalIncome = 0,
-      totalMonthlySpent = 0,
-    } = req.body;
+// Authentication & Identity Verification Routes
+app.use('/api/auth', createAuthRouter());
 
-    const currencySymbol = currency === 'USD' ? '$' : '₹';
-    const remainingCategoryBudget = categoryBudget - categorySpent;
-    const isOverBudget = remainingCategoryBudget < price;
-    const remainingPercentage = categoryBudget > 0 ? ((categorySpent / categoryBudget) * 100).toFixed(0) : 0;
+// Account Aggregator (FIU) Routes
+app.use('/api/aa', aaRouter);
 
-    const gemini = getGeminiClient();
-
-    if (gemini) {
-      const prompt = `You are a helpful, practical Indian financial advisor for BudgetPal.
-TARGET AUDIENCE: Indian users, families, and young professionals.
-LANGUAGE: Use simple, plain everyday English. DO NOT use high-level English, heavy financial terms, or difficult words.
-CURRENCY: Currency is in Indian Rupee (INR - ₹) as the primary option. If Dollar (USD - $) is chosen, mention USD as a secondary reference.
-DO NOT use any emojis in your response.
-
-Evaluate whether the user can afford this item right now:
-Item: "${itemName}"
-Price: ${currencySymbol}${price} (${currency})
-Category: ${category}
-Monthly Limit for this Category: ${currencySymbol}${categoryBudget}
-Already Spent in this Category: ${currencySymbol}${categorySpent} (${remainingPercentage}% used)
-Remaining Balance in this Category: ${currencySymbol}${remainingCategoryBudget}
-Total Monthly Income: ${currencySymbol}${totalIncome}
-Total Expenses so far: ${currencySymbol}${totalMonthlySpent}
-
-Analyze whether this purchase is safe for their monthly budget right now:
-Return a valid JSON object with the following fields:
-{
-  "decision": "YES" | "CAUTION" | "WAIT",
-  "headline": "A short, simple 1-sentence verdict in plain English without emojis",
-  "friendlyAdvice": "2-3 simple, practical sentences explaining why based on their budget and monthly savings.",
-  "smartAlternative": "One easy, practical Indian money-saving tip (e.g. wait 2 days to check if you really need it, check for festive/bank discount offers on Amazon/Flipkart, or adjust from another expense)."
-}
-Return ONLY pure JSON.`;
-
-      try {
-        const response = await gemini.models.generateContent({
-          model: 'gemini-3.8-flash',
-          contents: prompt,
-          config: {
-            responseMimeType: 'application/json',
-            temperature: 0.3,
-          },
-        });
-
-        const text = response.text?.trim() || '';
-        if (text) {
-          try {
-            const parsed = JSON.parse(text);
-            return res.json({ success: true, data: parsed, aiPowered: true });
-          } catch (parseErr) {
-            console.error('Failed to parse Gemini JSON output', parseErr);
-          }
-        }
-      } catch (geminiErr) {
-        console.warn('Gemini afford check unavailable, falling back to local budget rules:', geminiErr);
-      }
-    }
-
-    // Fallback smart rule-based evaluation in simple Indian English
-    let decision: 'YES' | 'CAUTION' | 'WAIT' = 'YES';
-    let headline = `Yes, you can buy this. ${currencySymbol}${price} fits inside your monthly budget.`;
-    let friendlyAdvice = `You still have ${currencySymbol}${remainingCategoryBudget} left in your ${category} budget. Spending within your set limits helps you save money smoothly without stress.`;
-    let smartAlternative = 'Add this expense to your tracker right away so your balance stays updated.';
-
-    if (isOverBudget) {
-      decision = 'WAIT';
-      const overBy = price - remainingCategoryBudget;
-      headline = `Wait: This item is ${currencySymbol}${overBy} more than your remaining ${category} limit.`;
-      friendlyAdvice = `Buying "${itemName}" right now will cross your monthly limit for ${category}. It is better to wait for next month or cut down other extra spends first so your savings stay safe.`;
-      smartAlternative = 'Try the 48-hour rule: wait 2 days before buying. Often you will realize you can manage without it or find a better price online.';
-    } else if (remainingCategoryBudget - price < categoryBudget * 0.15 && categoryBudget > 0) {
-      decision = 'CAUTION';
-      headline = `Be careful: This purchase leaves very little money in your ${category} budget.`;
-      friendlyAdvice = `After buying "${itemName}", you will have only ${currencySymbol}${remainingCategoryBudget - price} left for ${category} this entire month. Make sure you don't have other urgent needs coming up.`;
-      smartAlternative = 'Look for a bank credit/debit card discount offer or seasonal sale price before paying.';
-    }
-
-    res.json({
-      success: true,
-      data: {
-        decision,
-        headline,
-        friendlyAdvice,
-        smartAlternative,
-      },
-      aiPowered: false,
+// Helper: Reject requests attempting to transmit raw transaction lists to AI summary routes
+function rejectRawTransactionsPayload(body: any, res: Response): boolean {
+  if (
+    Array.isArray(body?.transactions) ||
+    Array.isArray(body?.context?.transactions) ||
+    Array.isArray(body?.rawTransactions)
+  ) {
+    res.status(400).json({
+      success: false,
+      message: 'Raw transactions are not accepted by AI endpoints. Send summarized category totals and trends only.',
     });
-  } catch (error: any) {
-    console.error('Error in /api/ai/can-i-afford:', error);
-    res.status(500).json({ success: false, error: error.message });
+    return true;
   }
-});
+  return false;
+}
 
-// AI Financial Advisor Overview Endpoint
-app.post('/api/ai/advisor', async (req, res) => {
+function summarizeCategoryTotalsForPrompt(rawTotals: unknown, currencySymbol: string): string {
+  if (!Array.isArray(rawTotals) || rawTotals.length === 0) return 'No category totals provided';
+  return rawTotals
+    .slice(0, 12)
+    .map((item: any) => {
+      const cat = sanitizeText(item?.category, 40) || 'Other';
+      const spent = sanitizeNumber(item?.spent, 0);
+      const limit = sanitizeNumber(item?.limit, 0);
+      return `${cat}: ${currencySymbol}${spent} / ${currencySymbol}${limit}`;
+    })
+    .join('; ');
+}
+
+function summarizeTrendForPrompt(rawTrend: unknown, currencySymbol: string): string {
+  if (!Array.isArray(rawTrend) || rawTrend.length === 0) return 'Stable';
+  return rawTrend
+    .slice(0, 6)
+    .map((w: any) => {
+      const label = sanitizeText(w?.weekLabel, 20) || 'Week';
+      const spent = sanitizeNumber(w?.spent, 0);
+      return `${label}: ${currencySymbol}${spent}`;
+    })
+    .join(', ');
+}
+
+// Monthly Review AI Insight Endpoint (Summarized Dataset Only)
+app.post('/api/ai/advisor', aiRateLimiter, async (req, res) => {
   try {
-    const {
-      currency = 'INR',
-      monthlyIncome = 0,
-      monthlySpent = 0,
-      savingsRate = 0,
-      exceededCategories = [],
-      topExpenseCategory = 'General',
-    } = req.body;
+    if (rejectRawTransactionsPayload(req.body, res)) return;
+
+    const currency = req.body?.currency === 'USD' ? 'USD' : 'INR';
+    const monthlyIncome = sanitizeNumber(req.body?.monthlyIncome, 0);
+    const monthlySpent = sanitizeNumber(req.body?.monthlySpent, 0);
+    const savingsRate = sanitizeNumber(req.body?.savingsRate, 0, 0, 100);
+    const exceededCategories = Array.isArray(req.body?.exceededCategories)
+      ? req.body.exceededCategories.slice(0, 10).map((c: unknown) => sanitizeText(c, 40)).filter(Boolean)
+      : [];
+    const topExpenseCategory = sanitizeText(req.body?.topExpenseCategory, 50) || 'General';
+    const trendDirection = sanitizeText(req.body?.trendDirection, 20) || 'stable';
+
+    const gemini = getGeminiClient();
+    if (!gemini) {
+      return res.status(503).json({
+        success: false,
+        code: 'AI_UNAVAILABLE',
+        message: 'Insights unavailable right now because the AI service is not configured on this server.',
+      });
+    }
 
     const currencySymbol = currency === 'USD' ? '$' : '₹';
-    const gemini = getGeminiClient();
+    const categorySummary = summarizeCategoryTotalsForPrompt(req.body?.categoryTotals, currencySymbol);
+    const weeklyTrendSummary = summarizeTrendForPrompt(req.body?.weeklyTrend, currencySymbol);
 
-    if (gemini) {
-      const prompt = `You are a friendly Indian personal finance advisor for BudgetPal.
-TARGET AUDIENCE: Everyday Indian people, families, and young earners.
-LANGUAGE: Use plain, simple English. DO NOT use high-level English, academic terms, or complicated jargon.
-CURRENCY: Primary currency is Indian Rupee (INR - ₹). Dollar (USD - $) is secondary.
-DO NOT use any emojis in your response.
+    const prompt = `You are a friendly personal finance advisor for BudgetPal.
+Use plain, simple English without emojis.
 
-The user's monthly money numbers:
+Summarized monthly metrics (no raw transactions):
 - Currency: ${currency} (${currencySymbol})
 - Monthly Income: ${currencySymbol}${monthlyIncome}
 - Monthly Spent: ${currencySymbol}${monthlySpent}
-- Current Savings Rate: ${savingsRate}%
-- Categories crossing their limit: ${exceededCategories.length > 0 ? exceededCategories.join(', ') : 'None, great control!'}
-- Top spending category: ${topExpenseCategory}
+- Savings Rate: ${savingsRate}%
+- Spending Trend: ${trendDirection} (${weeklyTrendSummary})
+- Exceeded Categories: ${exceededCategories.length > 0 ? exceededCategories.join(', ') : 'None'}
+- Top Category: ${topExpenseCategory}
+- Category Totals: ${categorySummary}
 
-Give 3 simple, practical tips in everyday English that an Indian user can do easily today.
-Return a valid JSON object:
+Give 3 practical budgeting tips in everyday English.
+Return ONLY valid JSON:
 {
-  "greeting": "A warm, simple 1-sentence opening greeting in plain English",
-  "summaryHeadline": "A clear, simple sentence about their spending and savings health",
+  "greeting": "Short 1-sentence opening greeting",
+  "summaryHeadline": "1-sentence summary of their spending and savings health",
   "tips": [
-    { "title": "Catchy 3-word title", "description": "1-2 simple sentences of practical advice (e.g. UPI habit, Swiggy/dining cut, or starting a small SIP/RD)" },
-    { "title": "Catchy 3-word title", "description": "1-2 simple sentences of practical advice" },
-    { "title": "Catchy 3-word title", "description": "1-2 simple sentences of practical advice" }
+    { "title": "Short 3-word title", "description": "1-2 simple sentences of practical budgeting advice" },
+    { "title": "Short 3-word title", "description": "1-2 simple sentences of practical budgeting advice" },
+    { "title": "Short 3-word title", "description": "1-2 simple sentences of practical budgeting advice" }
   ],
-  "cheer": "A short, encouraging closing sentence in simple English"
+  "cheer": "Short encouraging closing sentence"
 }`;
 
-      try {
-        const response = await gemini.models.generateContent({
-          model: 'gemini-3.8-flash',
-          contents: prompt,
-          config: {
-            responseMimeType: 'application/json',
-            temperature: 0.4,
-          },
-        });
+    const response = await gemini.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: prompt,
+      config: {
+        responseMimeType: 'application/json',
+      },
+    });
 
-        const text = response.text?.trim() || '';
-        if (text) {
-          try {
-            const parsed = JSON.parse(text);
-            return res.json({ success: true, data: parsed, aiPowered: true });
-          } catch (parseErr) {
-            console.error('Failed to parse Gemini advisor output', parseErr);
-          }
-        }
-      } catch (geminiErr) {
-        console.warn('Gemini advisor unavailable, falling back to local financial insights:', geminiErr);
-      }
+    const text = response.text?.trim() || '';
+    if (!text) {
+      return res.status(502).json({
+        success: false,
+        message: 'The AI service returned an empty summary. Please try again.',
+      });
     }
 
-    // High quality simple Indian rule-based fallback
-    const hasOverage = exceededCategories.length > 0;
-    const tips = [
-      {
-        title: hasOverage ? 'Control High Spends' : 'Keep Up Good Habits',
-        description: hasOverage
-          ? `Your spending in ${exceededCategories.join(' and ')} is crossing your set limit. Try taking a break from extra shopping or food delivery for one week.`
-          : `You have not crossed any category limits this month. Staying disciplined every month helps your bank balance grow steadily.`,
-      },
-      {
-        title: 'The 50/30/20 Rule',
-        description: `Try to keep 50% for basic needs (rent, groceries, bills), 30% for personal lifestyle, and save at least 20% right after your salary comes in.`,
-      },
-      {
-        title: 'Save Small Daily',
-        description: `Saving just ${currencySymbol}${currency === 'USD' ? '5' : '150'} a day adds up to over ${currencySymbol}${currency === 'USD' ? '1,800' : '54,000'} in a year. You can put this in a bank RD or Mutual Fund SIP.`,
-      },
-    ];
+    const parsed = JSON.parse(text);
+    const safeTips = Array.isArray(parsed.tips)
+      ? parsed.tips.slice(0, 5).map((t: any) => ({
+          title: sanitizeText(t?.title, 80),
+          description: sanitizeText(t?.description, 320),
+        }))
+      : [];
 
-    res.json({
+    return res.json({
       success: true,
       data: {
-        greeting: "Namaste! Here is your quick monthly money summary.",
-        summaryHeadline: hasOverage
-          ? `You have a couple of categories running over budget, but simple adjustments this week will bring things back in control.`
-          : `Your money management is on track with a healthy ${savingsRate}% savings rate.`,
-        tips,
-        cheer: 'Saving regularly today gives peace of mind and financial freedom tomorrow.',
+        greeting: sanitizeText(parsed.greeting, 200),
+        summaryHeadline: sanitizeText(parsed.summaryHeadline, 260),
+        tips: safeTips,
+        cheer: sanitizeText(parsed.cheer, 200),
       },
-      aiPowered: false,
+      aiPowered: true,
     });
   } catch (error: any) {
     console.error('Error in /api/ai/advisor:', error);
-    res.status(500).json({ success: false, error: error.message });
-  }
-});
-
-// Auto-Parse / Categorize Bank SMS or Statement Text
-app.post('/api/ai/parse-transaction', async (req, res) => {
-  try {
-    const { text, currency = 'INR' } = req.body;
-    if (!text) {
-      return res.status(400).json({ success: false, message: 'Text is required' });
-    }
-
-    const gemini = getGeminiClient();
-    if (gemini) {
-      const prompt = `Extract transaction details from this Indian bank SMS, UPI notification, or expense note: "${text}".
-Recognize common Indian banks and apps: HDFC Bank, SBI, ICICI Bank, Axis Bank, Kotak, Punjab National Bank, Google Pay, PhonePe, Paytm, CRED, Swiggy, Zomato, Blinkit, Zepto, Amazon, Flipkart, Uber, Ola.
-Currency: Primary is INR (₹).
-DO NOT include any emojis.
-Return JSON:
-{
-  "title": "Clean merchant, payee, or employer name (e.g. Swiggy, Starbucks, Acme Salary, Landlord Rent, Amazon India)",
-  "amount": number (positive float),
-  "type": "expense" | "income",
-  "category": "Food & Dining" | "Housing & Rent" | "Shopping" | "Transportation" | "Entertainment" | "Health & Medical" | "Education" | "Bills & Utilities" | "Salary & Work" | "Other"
-}`;
-      try {
-        const response = await gemini.models.generateContent({
-          model: 'gemini-3.8-flash',
-          contents: prompt,
-          config: { responseMimeType: 'application/json' },
-        });
-        const parsed = JSON.parse(response.text?.trim() || '{}');
-        return res.json({ success: true, data: parsed, aiPowered: true });
-      } catch (err) {
-        console.warn('Gemini parse failed, falling back to regex:', err);
-      }
-    }
-
-    // Regex fallback with Indian formats
-    const amountMatch = text.match(/(?:(?:rs\.?|inr|\$)\s*([\d,]+(?:\.\d+)?)|([\d,]+(?:\.\d+)?)\s*(?:rs\.?|inr|usd))/i);
-    const amount = amountMatch ? parseFloat((amountMatch[1] || amountMatch[2]).replace(/,/g, '')) : 0;
-    const isIncome = /credited|salary|received|deposit/i.test(text);
-
-    let category = 'Other';
-    if (/swiggy|zomato|starbucks|food|mcdonald|restaurant|cafe|dinner|lunch|grocery|blinkit|zepto|instamart|dmart|chai/i.test(text)) category = 'Food & Dining';
-    else if (/uber|ola|metro|petrol|fuel|gas|train|flight|bus|irctc|fastag/i.test(text)) category = 'Transportation';
-    else if (/amazon|flipkart|myntra|zara|store|mall|cloth|ajio|meesho|nykaa/i.test(text)) category = 'Shopping';
-    else if (/netflix|movie|cinema|game|spotify|concert|hotstar|pvr|inox|prime/i.test(text)) category = 'Entertainment';
-    else if (/rent|maintenance|electricity|wifi|water|bill|airtel|jio|broadband|bescom|tneb|tatapower/i.test(text)) category = 'Bills & Utilities';
-    else if (/doctor|hospital|pharmacy|medicine|apollo|1mg|practo|clinic/i.test(text)) category = 'Health & Medical';
-    else if (/school|college|tuition|course|udemy|coursera|books/i.test(text)) category = 'Education';
-    else if (/salary|bonus|freelance|client|stipend|consulting/i.test(text)) category = 'Salary & Work';
-    else if (/rent|maintenance|electricity|wifi|water|bill/i.test(text)) category = 'Bills & Utilities';
-
-    res.json({
-      success: true,
-      data: {
-        title: text.slice(0, 30),
-        amount: amount || 50,
-        type: isIncome ? 'income' : 'expense',
-        category,
-      },
-      aiPowered: false,
+    return res.status(502).json({
+      success: false,
+      message: 'Unable to generate your monthly review right now. Please try again shortly.',
     });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Interactive AI Wealth Advisor & Financial Intelligence Chat
-app.post('/api/ai/chat', async (req, res) => {
+// Interactive Ask Endpoint (Summarized Dataset Context Only)
+app.post('/api/ai/chat', aiRateLimiter, async (req, res) => {
   try {
-    const {
-      message,
-      history = [],
-      context = {},
-    } = req.body;
+    if (rejectRawTransactionsPayload(req.body, res)) return;
 
-    if (!message || typeof message !== 'string') {
-      return res.status(400).json({ success: false, message: 'Message string is required' });
+    const message = sanitizeText(req.body?.message, 600);
+    if (!message) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please enter a question (up to 600 characters).',
+      });
     }
 
-    const {
-      currency = 'INR',
-      monthlyIncome = 0,
-      monthlySpent = 0,
-      savingsRate = 0,
-      exceededCategories = [],
-      topExpenseCategory = 'General',
-      bankBalance = 0,
-      milestones = [],
-    } = context;
+    const history = Array.isArray(req.body?.history) ? req.body.history : [];
+    const context = req.body?.context && typeof req.body.context === 'object' ? req.body.context : {};
 
-    const currencySymbol = currency === 'USD' ? '$' : '₹';
     const gemini = getGeminiClient();
-
-    if (gemini) {
-      const systemInstruction = `You are a helpful, practical Indian Personal Finance Guide and Wealth Advisor for BudgetPal.
-TARGET AUDIENCE:
-Everyday Indian people, salaried employees, college students, and Indian families.
-
-LANGUAGE RULES:
-- Use SIMPLE, PLAIN, EVERYDAY ENGLISH.
-- DO NOT use high-level, fancy, or academic English. Avoid difficult words like "disaggregate", "alpha generation", "drawdowns", "amortization", "satellite equity", or "volatility buffering".
-- Explain everything in simple words, just like a helpful, experienced Indian friend or mentor explaining money to family.
-- Keep sentences short, clear, and direct.
-
-CURRENCY RULES:
-- PRIMARY CURRENCY IS INDIAN RUPEE (INR - ₹).
-- Always give recommendations, calculations, SIP numbers, and budget targets in INR (₹) first. Use standard Indian number formatting (e.g. ₹500, ₹2,000, ₹10,000, ₹50,000, ₹1 Lakh, ₹5 Lakhs, ₹10 Lakhs, ₹1 Crore).
-- If the user asks in Dollar ($) or if the currency passed is USD, show the Dollar ($) amount as a SECONDARY option with equivalent INR value in brackets (e.g., "$100 (~₹8,500)").
-
-INDIAN FINANCIAL STRATEGIES & CONTEXT:
-1. Saving Strategies:
-   - Emergency Fund: Keep 3 to 6 months of living expenses safe in a Bank Fixed Deposit (FD), Recurring Deposit (RD), or High-Interest Savings Account / Liquid Mutual Fund. This protects you during medical needs or job changes.
-   - The 50/30/20 Rule for Indian Homes: 50% for Needs (Ghar ka kharcha, rent, groceries, electricity, school fees), 30% for Lifestyle (eating out, movies, clothes, trips), 20% for Savings & Investments.
-   - Pay Yourself First: Transfer your savings into investments on your salary credit date (1st to 5th of the month) before spending.
-2. Expense Reduction:
-   - Daily UPI Spends: Small ₹50, ₹100, ₹200 UPI payments on Google Pay, PhonePe, or Paytm add up to thousands without noticing. Track UPI weekly.
-   - Food Delivery & Quick Commerce: Reduce ordering on Swiggy, Zomato, Blinkit, and Zepto to 1 or 2 times a week. Cooking at home easily saves ₹3,000 to ₹8,000 every month.
-   - Subscriptions: Check and cancel unused OTT streaming apps (Netflix, Prime, Hotstar, Spotify) or gym memberships.
-   - 48-Hour Rule: Wait 2 days before buying anything above ₹2,000 on Amazon or Flipkart to stop impulse buying.
-3. Simple Investing for Indian People:
-   - Mutual Fund SIP (Systematic Investment Plan): Recommend starting an automated SIP in a low-cost Nifty 50 Index Fund or Flexi-Cap fund. Even ₹1,000 to ₹5,000 every month builds huge wealth over 5 to 10 years through compounding.
-   - Safe Government Savings: Public Provident Fund (PPF) for guaranteed 7.1%+ tax-free return backed by the Government of India.
-   - Gold: Suggest Sovereign Gold Bonds (SGB) or digital gold for family gold needs instead of jewelry with high making charges.
-   - Retirement: National Pension Scheme (NPS) for retirement and extra tax deductions (Section 80CCD).
-4. Loans & Debts:
-   - Credit Cards: Always pay 100% of the total credit card bill before the due date. Never pay just the "minimum due" because credit cards charge huge interest of 40% to 42% per year!
-   - Clear high-interest personal loans or instant app loans before doing big investments.
-
-CRITICAL CONSTRAINTS:
-- DO NOT USE ANY EMOJIS. Maintain a clean, professional, and clear text layout.
-- Ground advice directly in the user's active financial context where relevant:
-  * Current Currency: ${currency} (${currencySymbol})
-  * Monthly Income: ${currencySymbol}${monthlyIncome.toLocaleString()}
-  * Monthly Spent: ${currencySymbol}${monthlySpent.toLocaleString()}
-  * Current Savings Rate: ${savingsRate}%
-  * Over-limit Categories: ${exceededCategories.length > 0 ? exceededCategories.join(', ') : 'None'}
-  * Top Expense Category: ${topExpenseCategory}
-  * Liquid Cash in Accounts: ${currencySymbol}${bankBalance.toLocaleString()}
-  * Life Milestones: ${milestones.map((m: any) => `${m.title} (Year ${m.targetYears})`).join(', ') || 'General Wealth Building'}
-- Format responses cleanly with brief section headers, clear bullet points, and specific Rupee examples.
-- Include 3 practical, simple next steps that the user can do today.`;
-
-      // Build conversation contents for Gemini
-      const conversationContents: any[] = [];
-
-      // Add recent history if provided
-      if (Array.isArray(history) && history.length > 0) {
-        history.slice(-6).forEach((h: any) => {
-          if (h.role === 'user' || h.role === 'model') {
-            conversationContents.push({
-              role: h.role,
-              parts: [{ text: h.text }],
-            });
-          }
-        });
-      }
-
-      // Add current user prompt
-      conversationContents.push({
-        role: 'user',
-        parts: [{ text: message }],
+    if (!gemini) {
+      return res.status(503).json({
+        success: false,
+        code: 'AI_UNAVAILABLE',
+        message: 'Insights unavailable right now because the AI service is not configured on this server.',
       });
+    }
 
-      try {
-        const response = await gemini.models.generateContent({
-          model: 'gemini-3.8-flash',
-          contents: conversationContents,
-          config: {
-            systemInstruction,
-            temperature: 0.3,
-          },
-        });
+    const currency = context.currency === 'USD' ? 'USD' : 'INR';
+    const currencySymbol = currency === 'USD' ? '$' : '₹';
+    const monthlyIncome = sanitizeNumber(context.monthlyIncome, 0);
+    const monthlySpent = sanitizeNumber(context.monthlySpent, 0);
+    const savingsRate = sanitizeNumber(context.savingsRate, 0, 0, 100);
+    const exceededCategories = Array.isArray(context.exceededCategories)
+      ? context.exceededCategories.slice(0, 10).map((c: unknown) => sanitizeText(c, 40)).filter(Boolean)
+      : [];
+    const topExpenseCategory = sanitizeText(context.topExpenseCategory, 50) || 'General';
+    const trendDirection = sanitizeText(context.trendDirection, 20) || 'stable';
+    const categorySummary = summarizeCategoryTotalsForPrompt(context.categoryTotals, currencySymbol);
+    const weeklyTrendSummary = summarizeTrendForPrompt(context.weeklyTrend, currencySymbol);
+    const milestones = Array.isArray(context.milestoneTargets)
+      ? context.milestoneTargets.slice(0, 6).map((m: any) => {
+          const title = sanitizeText(m?.title, 60);
+          const yrs = sanitizeNumber(m?.targetYears, 1, 1, 60);
+          return `${title} (Year ${yrs})`;
+        })
+      : [];
 
-        const reply = response.text?.trim() || '';
-        if (reply) {
-          return res.json({
-            success: true,
-            reply,
-            aiPowered: true,
+    const systemInstruction = `You are a helpful, practical personal finance guide for BudgetPal.
+Use simple, plain everyday English without emojis.
+Primary currency is Indian Rupee (INR - ₹), with USD ($) as secondary when selected.
+
+Ground advice strictly in the user's summarized monthly metrics (no raw transactions):
+- Currency: ${currency} (${currencySymbol})
+- Monthly Income: ${currencySymbol}${monthlyIncome.toLocaleString()}
+- Monthly Spent: ${currencySymbol}${monthlySpent.toLocaleString()}
+- Savings Rate: ${savingsRate}%
+- Spending Trend: ${trendDirection} (${weeklyTrendSummary})
+- Category Totals: ${categorySummary}
+- Over-limit Categories: ${exceededCategories.length > 0 ? exceededCategories.join(', ') : 'None'}
+- Top Expense Category: ${topExpenseCategory}
+- Life Milestones: ${milestones.join(', ') || 'General Wealth Building'}
+
+Provide clear, practical steps in plain text.`;
+
+    const conversationContents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+
+    for (const h of history.slice(-6)) {
+      if ((h?.role === 'user' || h?.role === 'model') && typeof h?.text === 'string') {
+        const cleanTurn = sanitizeText(h.text, 600);
+        if (cleanTurn) {
+          conversationContents.push({
+            role: h.role,
+            parts: [{ text: cleanTurn }],
           });
         }
-      } catch (geminiErr) {
-        console.warn('Gemini chat unavailable, falling back to algorithmic financial strategist:', geminiErr);
       }
     }
 
-    // Simple Indian financial engine fallback (Plain English, INR primary)
-    const lower = message.toLowerCase();
-    let reply = '';
+    conversationContents.push({
+      role: 'user',
+      parts: [{ text: message }],
+    });
 
-    const monthlySurplus = Math.max(0, monthlyIncome - monthlySpent);
-    const recEmergencyFund = monthlySpent * 6;
-    const isUSD = currency === 'USD';
-    const primaryCurrencyDisplay = isUSD ? `$${monthlySurplus} (~₹${(monthlySurplus * 85).toLocaleString()})` : `₹${monthlySurplus.toLocaleString()}`;
-    const primaryReserveDisplay = isUSD ? `$${recEmergencyFund} (~₹${(recEmergencyFund * 85).toLocaleString()})` : `₹${recEmergencyFund.toLocaleString()}`;
+    const response = await gemini.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: conversationContents,
+      config: {
+        systemInstruction,
+      },
+    });
 
-    if (lower.includes('invest') || lower.includes('stock') || lower.includes('portfolio') || lower.includes('mutual') || lower.includes('sip') || lower.includes('asset') || lower.includes('crypto')) {
-      reply = `Simple Investment Plan for Indian Earners:
-
-Based on your monthly remaining savings of ${primaryCurrencyDisplay} (${savingsRate}% savings rate), here is an easy step-by-step investment plan:
-
-1. Start a Monthly Mutual Fund SIP:
-   - Put 70% of your extra money (about ${isUSD ? `$${(monthlySurplus * 0.7).toFixed(0)} (~₹${(monthlySurplus * 0.7 * 85).toFixed(0)})` : `₹${(monthlySurplus * 0.7).toFixed(0)}`}/month) into a low-cost Nifty 50 Index Fund or Flexi-Cap Mutual Fund.
-   - Set up automatic deduction right after your salary date (like 5th of every month).
-   - This invests directly in India's top 50 companies and grows along with India's economy.
-
-2. Safe Government Options (PPF or Bank FD):
-   - Put 20% into Public Provident Fund (PPF) or a Bank Fixed Deposit.
-   - PPF gives guaranteed 7.1%+ tax-free return backed by the Government of India.
-
-3. Gold for Family Safety:
-   - Put the remaining 10% into Sovereign Gold Bonds (SGB) or Gold ETFs online.
-   - You get real gold price growth plus 2.5% extra yearly interest, with no making charges or theft risk.
-
-4. Important First Step:
-   - Make sure you keep at least 3 to 6 months of living expenses (${primaryReserveDisplay}) safe in a bank account or FD before taking high risk in stocks.`;
-
-    } else if (lower.includes('save') || lower.includes('saving') || lower.includes('emergency') || lower.includes('50/30/20') || lower.includes('cushion')) {
-      reply = `Easy Savings Plan for Indian Households:
-
-1. The Simple 50-30-20 Rule:
-   - 50% for Needs: Keep ${currencySymbol}${(monthlyIncome * 0.5).toLocaleString()} for essential home costs (rent, groceries, electricity, medicines, school fees).
-   - 30% for Wants: Keep ${currencySymbol}${(monthlyIncome * 0.3).toLocaleString()} for dining out, movies, shopping, and trips.
-   - 20% for Savings: Move ${currencySymbol}${(monthlyIncome * 0.2).toLocaleString()} straight to your savings account or SIP the day your salary arrives.
-
-2. Build Your Emergency Safety Cushion:
-   - Target: 3 to 6 months of living expenses (${primaryReserveDisplay}).
-   - Keep this money in a Bank Fixed Deposit (FD) or high-interest savings account.
-   - Do not invest this emergency money in risky stocks or locked schemes. Use it only when there is an urgent medical or family emergency.
-
-3. Easy Daily Saving Habit:
-   - Save just ${currency === 'USD' ? '$2 (~₹170)' : '₹150 to ₹200'} every single day.
-   - In 1 year, this quietly becomes over ${currency === 'USD' ? '$700 (~₹60,000)' : '₹60,000'} without hurting your lifestyle.`;
-
-    } else if (lower.includes('expense') || lower.includes('cut') || lower.includes('reduce') || lower.includes('spend') || lower.includes('bill') || lower.includes('budget')) {
-      reply = `Simple Ways to Cut Extra Monthly Expenses in India:
-
-1. Check Daily UPI Spends:
-   - Small ₹50, ₹100, ₹250 payments on Google Pay, PhonePe, or Paytm feel small, but they add up to thousands every month.
-   - Check your UPI bank statement once every Sunday to see where small leaks are happening.
-
-2. Food Orders and Quick Delivery:
-   ${exceededCategories.length > 0 
-     ? `- Your category limit for ${exceededCategories.join(' and ')} is crossing the line. Avoid food delivery and retail apps for the next 7 days.`
-     : `- Your biggest expense is in ${topExpenseCategory}. Cutting just 10% from this saves ${currencySymbol}${(monthlySpent * 0.1).toFixed(0)} every month.`}
-   - Limit Swiggy, Zomato, Blinkit, and Zepto orders to once or twice a week. Home cooked food easily saves ₹4,000 to ₹8,000 every month.
-
-3. The 48-Hour Shopping Rule:
-   - Whenever you want to buy something above ${currency === 'USD' ? '$30 (~₹2,500)' : '₹2,000'} on Amazon, Flipkart, or Myntra, wait 2 days.
-   - In most cases, the impulse will pass and you will save your hard-earned money.
-
-4. Cancel Forgotten Subscriptions:
-   - Check mobile auto-debits for Netflix, Prime, Hotstar, Spotify, and gym fees you rarely use.`;
-
-    } else if (lower.includes('debt') || lower.includes('loan') || lower.includes('credit card') || lower.includes('emi') || lower.includes('interest')) {
-      reply = `Clear Your Debt Fast - Simple Indian Guide:
-
-1. Golden Rule for Credit Cards:
-   - Always pay 100% of your total credit card bill on time!
-   - NEVER pay only the "Minimum Amount Due". Banks charge huge interest rates of 40% to 42% per year on the remaining balance.
-
-2. Pay High-Interest Loans First:
-   - Pay off instant mobile loan apps and credit card balances first before anything else.
-   - Paying off a 36% interest loan is the same as earning a guaranteed 36% return on your money.
-
-3. Home Loans & Vehicle EMIs:
-   - If you have a home loan, try paying just 1 extra EMI every year or increase your EMI by 5% every time your salary increases. This can finish a 20-year loan in 12 to 14 years!`;
-
-    } else {
-      reply = `Simple Financial Health Check & Plan for You:
-
-Your Monthly Money Numbers:
-- Monthly Income: ${currencySymbol}${monthlyIncome.toLocaleString()} ${isUSD ? `(~₹${(monthlyIncome * 85).toLocaleString()})` : ''}
-- Monthly Expenses: ${currencySymbol}${monthlySpent.toLocaleString()}
-- Monthly Savings Rate: ${savingsRate}%
-- Main Spending Area: ${topExpenseCategory}
-
-3 Simple Steps to Follow:
-1. Keep Emergency Money: Keep at least ${primaryReserveDisplay} safe in a bank savings account or Fixed Deposit for peace of mind.
-2. Automate Your Savings: Move ${primaryCurrencyDisplay} into a Mutual Fund SIP or PPF right on the day your salary is credited.
-3. Control Daily Extra Spends: Keep an eye on UPI and food delivery apps to protect your monthly savings.
-
-You can ask me anything about starting a SIP, saving in PPF/FD, cutting food bills, or planning for a home or car!`;
+    const reply = response.text?.trim() || '';
+    if (!reply) {
+      return res.status(502).json({
+        success: false,
+        message: 'The AI service did not return an answer. Please try again.',
+      });
     }
 
-    res.json({
+    return res.json({
       success: true,
       reply,
-      aiPowered: false,
+      aiPowered: true,
     });
   } catch (err: any) {
     console.error('Error in /api/ai/chat:', err);
-    res.status(500).json({ success: false, error: err.message });
+    return res.status(502).json({
+      success: false,
+      message: 'Unable to reach the AI advisor right now. Please try again shortly.',
+    });
   }
 });
+
+function isHtmlNavigationRequest(req: Request): boolean {
+  if (req.method !== 'GET') return false;
+  if (req.path.startsWith('/api') || req.path.startsWith('/@') || req.path.startsWith('/src') || req.path.startsWith('/node_modules')) {
+    return false;
+  }
+  if (req.path.includes('.')) return false;
+  const accept = req.headers.accept || '';
+  return accept.includes('text/html') || accept.includes('*/*');
+}
 
 // Vite middleware & Static SPA handling
 async function startServer() {
@@ -548,17 +730,48 @@ async function startServer() {
       server: { middlewareMode: true },
       appType: 'spa',
     });
+
+    app.get('*', async (req, res, next) => {
+      if (!isHtmlNavigationRequest(req)) return next();
+      try {
+        const templatePath = path.resolve(process.cwd(), 'index.html');
+        const rawTemplate = fs.readFileSync(templatePath, 'utf-8');
+        const transformed = await vite.transformIndexHtml(req.originalUrl, rawTemplate);
+        const { html, robotsContent } = injectSeoIntoHtml(transformed, req);
+        res.setHeader('Content-Type', 'text/html');
+        res.setHeader('X-Robots-Tag', robotsContent);
+        return res.status(200).send(html);
+      } catch (e) {
+        return next(e);
+      }
+    });
+
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        index: false,
+        maxAge: '1y',
+        setHeaders: (res, filePath) => {
+          if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
     app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+      const distIndex = path.join(distPath, 'index.html');
+      const rawHtml = fs.readFileSync(distIndex, 'utf-8');
+      const { html, robotsContent } = injectSeoIntoHtml(rawHtml, req);
+      res.setHeader('Content-Type', 'text/html');
+      res.setHeader('X-Robots-Tag', robotsContent);
+      res.send(html);
     });
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`BudgetPal server running on port ${PORT}`);
+    process.stdout.write(`BudgetPal server running on port ${PORT}\n`);
   });
 }
 
